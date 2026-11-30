@@ -57,7 +57,8 @@ class PhotoSpotTests(unittest.TestCase):
     def test_scan_protects_feature_names_even_with_marketing_channel_id(self):
         for name in ("找机位", "找 机 位通知", "找\u200b機位", "机位推荐", "推薦機位", "摄影找机位活动"):
             with self.subTest(name=name), patch.object(chan, "parse", return_value=self.state(name)), \
-                 patch.object(chan, "Phone") as phone, patch.object(sys, "argv", ["chan_fast.py", "-s", "test", "scan"]), \
+                 patch.object(chan, "phone_model", return_value=""), patch.object(chan, "Phone") as phone, \
+                 patch.object(sys, "argv", ["chan_fast.py", "-s", "test", "scan"]), \
                  contextlib.redirect_stdout(io.StringIO()) as output:
                 chan.main()
                 self.assertEqual(output.getvalue(), "")
@@ -92,7 +93,7 @@ class PhotoSpotTests(unittest.TestCase):
         with patch.object(chan, "parse", return_value=self.state()):
             result = chan.toggle(p, "com.example", "recommend", False, "活动优惠")
         self.assertEqual(result.kind, chan.PROTECTED)
-        p.d.shell.assert_not_called()
+        p.conn.reader.shell.assert_not_called()
         p.click.assert_not_called()
 
     def test_targeted_restore_of_protected_notification_is_still_allowed(self):
@@ -111,6 +112,9 @@ class PhotoSpotTests(unittest.TestCase):
 
     def test_low_level_restore_can_enable_protected_channel(self):
         p = Mock(); p.locked.return_value = False
+        # 镜像桩：唯一执行点的点击落到点击原语，深链意图交给 Mock 自己吞掉
+        p.apply.side_effect = (lambda intent: p.click(*intent.at)
+                               if intent.kind == chan.IntentKind.TAP else None)
         with patch.object(chan, "parse", side_effect=[self.state(on=False), self.state()]), \
              patch.object(chan.ChannelPage, "refresh", return_value=chan.Reached(("允许通知", False, (500, 500)))), \
              patch.object(chan, "disabled_at", return_value=False), \

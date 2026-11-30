@@ -1,9 +1,14 @@
-"""Phone 的接口面：读屏策略、探路的包名过滤、安全模式、读屏 adapter 的名字。
+"""Phone 的接口面：读屏策略、探路的包名过滤、安全模式、读屏 adapter 的归属。
 
 守的是「这些状态从哪来」：一次渠道尝试的诊断归 chan_fast（Attempt），
-读屏策略与设备记忆归 Phone 构造处声明的字段。装配统一走 fixtures。
+读屏策略归观测基座（`p.screen.*`），读屏 adapter 归连接基座（`p.conn.reader`）——
+门面上没有第二条访问路径（ADR-0045、#1479）。装配统一走 fixtures。
 """
+import contextlib
+import io
+import os
 import sys
+import tempfile
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -13,8 +18,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tool"))
 import explore
 import fast
-from fixtures import Clock, Device, Timeline, fake_phone, install_clock, phone_stub
+from phone import connection as phone_connection
+from fixtures import Clock, Device, Timeline, fake_phone, install_clock, load_recipe, patched_clock
+from fixtures import phone_stub
 from reader import Reader
+
 
 # 同一屏里两个 App 的文字：Settings 自己的一行，和浮在它上面的另一个窗口
 TWO_WINDOWS = '''<hierarchy rotation="0">
@@ -36,7 +44,7 @@ class TextsTests(unittest.TestCase):
     def test_systemui_text_is_dropped_unless_the_page_is_systemui(self):
         p = fake_phone(stages=[(0.0, SYSTEMUI_PAGE)])
         self.assertEqual(p.texts(), [])                              # 状态栏文字默认不算
-        p.systemui_text = True
+        p.screen.systemui_text = True
         self.assertEqual([t for t, _, _ in p.texts()], ["状态栏", "允许通知"])
 
 
@@ -56,16 +64,19 @@ class ReaderTests(unittest.TestCase):
     def test_fixtures_device_is_a_reader(self):
         self.assertIsInstance(reader(), Reader)
 
-    def test_a_stub_reader_is_the_same_object_as_d(self):
-        p = phone_stub("S", d=reader())
-        self.assertIs(p.d, p.reader)                                  # `d` 只是历史名字
-        p.d = reader()                                                # 写 `d` 也写穿到 reader
-        self.assertIsNotNone(p.reader)
+    def test_a_stub_reader_lives_on_the_connection(self):
+        dev = reader()
+        p = phone_stub("S")
+        p.conn.reader = dev
+        self.assertIs(p.conn.reader, dev)
+        for gone in ("d", "reader"):                                  # 门面上不再有第二条访问路径
+            with self.assertRaises(AttributeError):
+                getattr(p, gone)
 
     def test_phone_can_be_built_from_a_named_reader(self):
         r = reader()
         p = fast.Phone("S", log=False, reader=r)
-        self.assertIs(p.reader, r)
+        self.assertIs(p.conn.reader, r)
         self.assertEqual((p.W, p.H), (1080, 2340))
         self.assertEqual(p.texts(), [])                               # 没连手机也能读屏（空树）
         p.close()
@@ -83,6 +94,9 @@ LIST_PAGE = '''<hierarchy rotation="0">
     <node class="android.widget.Switch" checkable="true" checked="true" bounds="[950,500][1060,580]"/>
   </node>
 </hierarchy>'''
+
+# 同一页，两个开关都已经关着：off() 只有 checked、没有 target，台账为空
+CLOSED_PAGE = LIST_PAGE.replace('checked="true"', 'checked="false"')
 
 
 CARD_PAGE = '''<hierarchy rotation="0">
@@ -186,21 +200,25 @@ class OffDriverTests(unittest.TestCase):
     def phone(self, reads, size=(1080, 2340)):
         p = phone_stub("S")
         p.W, p.H = size
-        p.tree = Mock(return_value=ET.fromstring("<hierarchy/>"))
-        p.switches = Mock(side_effect=reads)
-        p.focus = Mock(return_value="app/settings")
-        p.click = Mock()
-        p.confirm = Mock(return_value=None)
-        p.scroll_more = Mock(return_value=False)
-        p.say = Mock()
-        p.back = Mock()
+        p.screen.tree = Mock(return_value=ET.fromstring("<hierarchy/>"))
+        p.screen.switches = p.switches = Mock(side_effect=reads)
+        # off() 的回退还会问 switch_rows()：一起桩掉，否则它跑真实现、对着空树空转，
+        # 这批用例就测不到「回退拿到的行」与实际读到的是同一份（标题回退的行为在 test_off_title_fallback）
+        p.screen.switch_rows = Mock(return_value=[])
+        p.screen.focus = Mock(return_value="app/settings")
+        p.screen.click = p.click = Mock()
+        p.toggler.confirm = p.confirm = Mock(return_value=None)
+        p.screen.scroll_more = p.scroll_more = Mock(return_value=False)
+        p.screen.say = p.say = Mock()
+        p.screen.back = p.back = Mock()
         return p
 
     def run_off(self, p, clock=None, **kwargs):
-        with patch.object(fast, "time", clock or Clock()):
+        clock = clock or Clock()
+        with patched_clock(clock):
             done = p.off(**kwargs)
-        p.tree.assert_called()
-        p.switches.assert_any_call(p.tree.return_value)   # 主循环真的带着这一棵树读屏
+        p.screen.tree.assert_called()
+        p.switches.assert_any_call(p.screen.tree.return_value)   # 主循环真的带着这一棵树读屏
         return done
 
     def test_first_target_is_clicked_alone_then_the_rest_follow(self):
@@ -211,7 +229,7 @@ class OffDriverTests(unittest.TestCase):
         done = self.run_off(p, clock=Clock(click_cost=0.0), page="页")
         self.assertEqual([c.args for c in p.click.call_args_list], [(500, 1000), (500, 800)])
         self.assertEqual(p.confirm.call_count, 2)   # 首击单独确认一次 + 收尾统一确认
-        self.assertEqual(p.focus.call_count, 2)     # start + 首击后的离页检查，第二下不再检查
+        self.assertEqual(p.screen.focus.call_count, 2)     # start + 首击后的离页检查，第二下不再检查
         self.assertEqual((done, p.switches.call_count), (2, 5))  # 多读的一次是首击后的坐标核对；没有要补的目标就不再读
 
     def test_a_confirmation_makes_every_following_click_slow(self):
@@ -219,11 +237,11 @@ class OffDriverTests(unittest.TestCase):
         mid = [("广告甲", True, (500, 800)), ("广告乙", False, (500, 1000))]
         after = [("广告甲", False, (500, 800)), ("广告乙", False, (500, 1000))]
         p = self.phone([rows, rows, mid, after, after, after])
-        p.confirm = Mock(return_value="确定")       # 第一个目标弹出确认框
+        p.toggler.confirm = p.confirm = Mock(return_value="确定")       # 第一个目标弹出确认框
         self.run_off(p, clock=Clock(click_cost=0.0), page="页")
         self.assertEqual([c.args for c in p.click.call_args_list], [(500, 1000), (500, 800)])
         self.assertEqual(p.confirm.call_count, 3)   # 首击 + 第二个目标各确认一次，收尾再一次
-        self.assertEqual(p.focus.call_count, 1)     # 确认分支不再走离页检查
+        self.assertEqual(p.screen.focus.call_count, 1)     # 确认分支不再走离页检查
 
     def test_non_slow_targets_are_clicked_with_a_short_pause_after_each(self):
         rows = [("广告甲", True, (500, 800)), ("广告乙", True, (500, 1000)), ("广告丙", True, (500, 1200))]
@@ -232,7 +250,7 @@ class OffDriverTests(unittest.TestCase):
         p = self.phone([rows, rows, mid, after, after, after, after])
         clock = Clock(click_cost=0.0)
         moments = []
-        p.click = Mock(side_effect=lambda *a: moments.append(clock.t))
+        p.screen.click = p.click = Mock(side_effect=lambda *a: moments.append(clock.t))
         self.run_off(p, clock=clock, page="页")
         self.assertEqual(round(moments[1] - moments[0], 2), 0.3)   # 首击后只核对坐标，不等确认框
         self.assertEqual(round(moments[2] - moments[1], 2), 0.06)  # 非 slow 的点击后停 0.06
@@ -285,8 +303,8 @@ class OffDriverTests(unittest.TestCase):
         p = self.phone([rows, rows, rows] + [[]] * 4)
         with patch.object(fast.time, "sleep") as sleep:
             done = p.off(page="页")
-        p.tree.assert_called()
-        p.switches.assert_any_call(p.tree.return_value)
+        p.screen.tree.assert_called()
+        p.switches.assert_any_call(p.screen.tree.return_value)
         p.say.assert_any_call("  ✗ 关不掉 广告推荐")
         p.click.assert_called_once_with(500, 800)   # 节点消失后不沿用旧坐标重拨
         self.assertEqual((done, p.changed), (0, []))
@@ -357,11 +375,13 @@ class OffDriverTests(unittest.TestCase):
         rows = [("广告推荐", True, (500, 800))]
         elsewhere = [("别的开关", True, (500, 700))]
         p = self.phone([rows, rows] + [elsewhere] * 10)
-        p.focus = Mock(side_effect=["app/settings", "app/settings"] + ["other/app"] * 10)
+        p.screen.focus = Mock(side_effect=["app/settings", "app/settings"] + ["other/app"] * 10)
         done = self.run_off(p, page="页")
         self.assertEqual((done, p.changed), (0, []))
         self.assertEqual([c.args for c in p.click.call_args_list], [(500, 800)])   # 不在新页上补点
-        self.assertEqual(p.focus.call_count, 7)     # 守卫：回读确实查过是否跳走（start / 首击 / 三次回读 / 两次重试）
+        # 守卫：回读确实查过是否跳走（start / 首击 / 三次回读 / 两次重试）；
+        # 挑不到标题落点时回退不多读前台，所以这里不增一次
+        self.assertEqual(p.screen.focus.call_count, 7)
         p.say.assert_any_call("  ✗ 关不掉 广告推荐")
 
     def test_a_retry_does_not_click_a_same_named_row_on_another_page(self):
@@ -369,7 +389,7 @@ class OffDriverTests(unittest.TestCase):
         rows = [("广告推荐", True, (500, 800))]
         elsewhere = [("广告推荐", True, (500, 700))]
         p = self.phone([rows, rows] + [elsewhere] * 10)
-        p.focus = Mock(side_effect=["app/settings", "app/settings"] + ["other/app"] * 10)
+        p.screen.focus = Mock(side_effect=["app/settings", "app/settings"] + ["other/app"] * 10)
         done = self.run_off(p, page="页")
         self.assertEqual([c.args for c in p.click.call_args_list], [(500, 800)])
         self.assertEqual((done, p.changed), (0, []))
@@ -391,7 +411,7 @@ class OffDriverTests(unittest.TestCase):
         plain, grey = ET.fromstring("<hierarchy/>"), ET.fromstring(
             '<hierarchy><node class="android.widget.Switch" checkable="true" checked="true"'
             ' enabled="false" bounds="[400,950][600,1050]"/></hierarchy>')
-        p.tree = Mock(side_effect=[plain, plain] + [grey] * 10)
+        p.screen.tree = Mock(side_effect=[plain, plain] + [grey] * 10)
         with patch.object(fast.time, "sleep"):
             done = p.off(page="页")
         clicks = [c.args for c in p.click.call_args_list]
@@ -408,7 +428,7 @@ class OffDriverTests(unittest.TestCase):
         p = self.phone([rows] * 20)
         grey = ET.fromstring('<hierarchy><node class="android.widget.Switch" checkable="true"'
                              ' checked="true" enabled="false" bounds="[400,750][600,850]"/></hierarchy>')
-        p.tree = Mock(return_value=grey)
+        p.screen.tree = Mock(return_value=grey)
         with patch.object(fast.time, "sleep"):
             done = p.off(page="页")
         self.assertEqual(done, 0)
@@ -426,7 +446,7 @@ class OffDriverTests(unittest.TestCase):
         grey = ET.fromstring(
             '<hierarchy><node class="android.widget.Switch" checkable="true" checked="true"'
             ' enabled="false" bounds="[400,750][600,850]"/></hierarchy>')   # 只盖住左列 (500,800)
-        p.tree = Mock(side_effect=[plain] + [grey] * 10)   # 首屏计划后（首击起）就只剩灰树
+        p.screen.tree = Mock(side_effect=[plain] + [grey] * 10)   # 首屏计划后（首击起）就只剩灰树
         with patch.object(fast.time, "sleep"):
             done = p.off(page="页")
         # 首击 + 两次补点，都落在可用那行；灰行一次不碰（#480 按计划逆序先点后一个）
@@ -442,7 +462,7 @@ class OffDriverTests(unittest.TestCase):
         grey = ET.fromstring(
             '<hierarchy><node class="android.widget.Switch" checkable="true" checked="true"'
             ' enabled="false" bounds="[400,750][600,850]"/></hierarchy>')
-        p.tree = Mock(side_effect=[plain, plain] + [grey] * 10)
+        p.screen.tree = Mock(side_effect=[plain, plain] + [grey] * 10)
         with patch.object(fast.time, "sleep"):
             done = p.off(page="页")
         self.assertEqual(done, 0)
@@ -453,8 +473,8 @@ class OffDriverTests(unittest.TestCase):
     def test_the_same_grey_row_is_reported_once_across_screens(self):
         rows = [("摇一摇广告", True, (500, 800))]
         p = self.phone([rows] * 5)
-        p.scroll_more = Mock(side_effect=[True, False])
-        p.tree = Mock(return_value=ET.fromstring(
+        p.screen.scroll_more = p.scroll_more = Mock(side_effect=[True, False])
+        p.screen.tree = Mock(return_value=ET.fromstring(
             '<hierarchy><node class="android.widget.Switch" checkable="true" checked="true"'
             ' enabled="false" bounds="[400,750][600,850]"/></hierarchy>'))
         with patch.object(fast.time, "sleep"):
@@ -473,7 +493,7 @@ class OffDriverTests(unittest.TestCase):
     def test_leaving_the_page_after_the_first_click_stops_the_segment(self):
         rows = [("广告甲", True, (500, 800)), ("广告乙", True, (500, 1000))]
         p = self.phone([rows, rows])
-        p.focus = Mock(side_effect=["app/settings", "other/app", "other/app"])
+        p.screen.focus = Mock(side_effect=["app/settings", "other/app", "other/app"])
         done = self.run_off(p, page="页")
         self.assertEqual(done, 0)
         p.click.assert_called_once_with(500, 1000)
@@ -516,7 +536,7 @@ class OffDriverTests(unittest.TestCase):
         first = [("个性化推荐", False, (500, 800))]
         second = [("猜你喜欢", False, (500, 1000))]
         p = self.phone([first, first, second])
-        p.scroll_more = Mock(side_effect=[True, False])
+        p.screen.scroll_more = p.scroll_more = Mock(side_effect=[True, False])
         done = self.run_off(p, page="页")
         self.assertEqual((done, p.switches.call_count), (0, 3))
         p.click.assert_not_called()
@@ -527,10 +547,271 @@ class OffDriverTests(unittest.TestCase):
         second = [("猜你喜欢", True, (500, 1000))]
         p = self.phone([first, first, second])
         p.safe_mode = True
-        p.scroll_more = Mock(side_effect=[True, False])
+        p.screen.scroll_more = p.scroll_more = Mock(side_effect=[True, False])
         self.run_off(p, page="页")
         p.click.assert_not_called()
         p.say.assert_any_call("  · 页：安全模式不做整页全关，本页 2 个开关未改动，需要时请按清单手动关")
+
+
+class MissedLedgerTests(unittest.TestCase):
+    """#788：拨不动的开关除了那行 ✗，还要记进引擎台账（形状与 `Phone.changed` 对齐）。"""
+
+    def phone(self, reads, size=(1080, 2340)):
+        p = phone_stub("S")
+        p.W, p.H = size
+        p.screen.tree = Mock(return_value=ET.fromstring("<hierarchy/>"))
+        p.screen.switches = p.switches = Mock(side_effect=reads)
+        p.screen.switch_rows = Mock(return_value=[])
+        p.screen.focus = Mock(return_value="app/settings")
+        p.screen.click = p.click = Mock()
+        p.toggler.confirm = p.confirm = Mock(return_value=None)
+        p.screen.scroll_more = p.scroll_more = Mock(return_value=False)
+        p.screen.say = p.say = Mock()
+        p.screen.back = p.back = Mock()
+        return p
+
+    def run_off(self, p, **kwargs):
+        with patched_clock(Clock()):                     # 假钟的 sleep 只推进读数，不真等
+            done = p.off(**kwargs)
+        p.screen.tree.assert_called()
+        p.switches.assert_any_call(p.screen.tree.return_value)   # 主循环真的带着这一棵树读屏
+        return done
+
+    def test_a_switch_that_will_not_budge_lands_in_the_ledger(self):
+        rows = [("广告推荐", True, (500, 800))]
+        p = self.phone([])
+        p.screen.switches = p.switches = Mock(return_value=rows)       # 一直拨不动：读几次都是开着
+        done = self.run_off(p, page="页")
+        self.assertEqual({c.args for c in p.click.call_args_list}, {(500, 800)})   # 首击 + 两轮补点都点它
+        self.assertEqual((done, p.changed), (0, []))
+        self.assertEqual(p.missed, [("页", "广告推荐")])
+
+    def test_the_same_switch_across_screens_is_counted_once(self):
+        """滚动后同一行还留在屏带里：每屏都会重新成为目标，但不能记成两个（#788 复核）。"""
+        rows = [("广告推荐", True, (500, 800))]
+        p = self.phone([])
+        p.screen.switches = p.switches = Mock(return_value=rows)
+        p.screen.scroll_more = p.scroll_more = Mock(side_effect=[True, False])
+        self.run_off(p, page="页")
+        self.assertEqual(p.missed, [("页", "广告推荐")])
+
+    def test_a_later_pass_that_gets_it_clears_the_ledger_entry(self):
+        """上一次没拨动、这一次拨到了：旧条目要撤销，否则结果页会报一次假失败。"""
+        rows = [("广告推荐", True, (500, 800))]
+        after = [("广告推荐", False, (500, 800))]
+        clicked = []
+        p = self.phone([])
+        p.screen.click = p.click = Mock(side_effect=lambda *a: clicked.append(a))
+        p.screen.switches = p.switches = Mock(side_effect=lambda *a: after if clicked else rows)
+        p.missed = [("页", "广告推荐")]            # 上一次 off() 留下的
+        done = self.run_off(p, page="页")
+        self.assertEqual((done, p.changed), (1, [("页", "广告推荐")]))
+        self.assertEqual(p.missed, [])
+
+    def test_a_second_pass_that_finds_it_closed_clears_the_ledger_entry(self):
+        """同页再调一次 off()：这次它已关着、不是目标，靠拨动计划的 checked 撤销旧条目。"""
+        rows = [("广告推荐", True, (500, 800))]
+        after = [("广告推荐", False, (500, 800))]
+        p = self.phone([])
+        p.screen.switches = p.switches = Mock(return_value=rows)
+        self.run_off(p, page="页")
+        self.assertEqual(p.missed, [("页", "广告推荐")])
+        p.screen.switches = p.switches = Mock(return_value=after)
+        self.run_off(p, page="页")
+        self.assertEqual(p.missed, [])
+
+    def test_a_protection_switch_that_will_not_open_lands_in_the_ledger_too(self):
+        rows = [("限制广告跟踪", False, (500, 800))]
+        p = self.phone([rows] * 20)
+        self.run_off(p, page="页")
+        p.say.assert_any_call("  ✗ 打不开 限制广告跟踪")
+        self.assertEqual(p.missed, [("页", "限制广告跟踪")])
+
+    def test_a_page_that_all_closes_leaves_the_ledger_empty(self):
+        rows = [("广告甲", True, (500, 800))]
+        after = [("广告甲", False, (500, 800))]
+        clicked = []
+        p = self.phone([])
+        p.screen.click = p.click = Mock(side_effect=lambda *a: clicked.append(a))
+        p.screen.switches = p.switches = Mock(side_effect=lambda *a: after if clicked else rows)
+        self.run_off(p, page="页")
+        self.assertEqual(p.missed, [])
+
+    def test_a_row_that_vanishes_after_being_switched_off_is_not_missed(self):
+        """点后从列表消失按已关记账（#486）：它进了 `changed`，不进台账。"""
+        rows = [("甲", True, (500, 800)), ("推荐位", True, (500, 1000))]
+        after = [("甲", True, (500, 800))]
+        p = self.phone([rows, rows] + [after] * 5)
+        self.run_off(p, page="页", only=["推荐位"])
+        self.assertEqual(p.changed, [("页", "推荐位")])
+        self.assertEqual(p.missed, [])
+
+    def test_a_grey_switch_is_not_missed(self):
+        """灰态是「被上级开关禁用」，不是没拨动（#333）。"""
+        lines = []
+        clock = Clock()
+        install_clock(fast, clock)
+        p = fake_phone(clock=clock, stages=[(0.0, GREY_LIST_PAGE)], say=lines.append)
+        p.off(page="页")
+        self.assertEqual(clock.clicks, 0)                                # 守卫：真的当过目标、但一下都没点
+        self.assertTrue(any("被上级开关禁用（开关是灰的），未改动 摇一摇广告" in line for line in lines))
+        self.assertEqual((p.changed, p.missed), ([], []))
+
+
+class MissedLineTests(unittest.TestCase):
+    def test_lists_page_and_title(self):
+        self.assertEqual(fast.missed_line([("设置·广告服务", "个性化广告推荐")]),
+                         "没拨动的开关：1 个（设置·广告服务 · 个性化广告推荐）")
+
+    def test_a_switch_without_a_page_name_is_listed_by_its_title(self):
+        self.assertEqual(fast.missed_line([("", "广告推荐")]), "没拨动的开关：1 个（广告推荐）")
+
+    def test_the_tail_beyond_the_limit_is_folded(self):
+        missed = [(f"页{i}", f"开关{i}") for i in range(10)]
+        line = fast.missed_line(missed, limit=8)
+        self.assertTrue(line.startswith("没拨动的开关：10 个（"))
+        self.assertIn("开关7", line)
+        self.assertNotIn("开关8", line)
+        self.assertTrue(line.endswith("等 2 个）"))
+
+
+class ReportRunTests(unittest.TestCase):
+    """#788：脚本跑完的收尾把「没拨动的开关」也算进退出码。"""
+
+    def quiet(self):
+        return patch.dict("os.environ", {"AAC_EVENTS": ""})
+
+    def test_a_clean_run_prints_nothing_and_returns_zero(self):
+        p = phone_stub("S")
+        with self.quiet(), patch("builtins.print") as out:
+            self.assertEqual(fast.report_run({}, p), 0)
+        out.assert_not_called()
+
+    def test_failed_steps_alone_still_exit_one(self):
+        with self.quiet(), patch("builtins.print") as out:
+            self.assertEqual(fast.report_run({"FAILED_STEPS": ["商店"]}, phone_stub("S")), 1)
+        out.assert_called_once_with("未完成步骤：商店", flush=True)
+
+    def test_missed_switches_alone_exit_one(self):
+        p = phone_stub("S")
+        p.missed = [("页", "个性化广告推荐")]
+        with self.quiet(), patch("builtins.print") as out:
+            self.assertEqual(fast.report_run({}, p), 1)
+        out.assert_called_once_with("没拨动的开关：1 个（页 · 个性化广告推荐）", flush=True)
+
+    def test_both_inputs_print_both_lines(self):
+        p = phone_stub("S")
+        p.missed = [("页", "广告推荐")]
+        with self.quiet(), patch("builtins.print") as out:
+            self.assertEqual(fast.report_run({"FAILED_STEPS": ["商店"]}, p), 1)
+        self.assertEqual([(c.args, c.kwargs) for c in out.call_args_list],
+                         [(("未完成步骤：商店",), {"flush": True}),
+                          (("没拨动的开关：1 个（页 · 广告推荐）",), {"flush": True})])
+
+    def test_a_recipe_whose_switches_will_not_budge_ends_with_a_failing_rc(self):
+        """假设备上跑一份脚本：点不动的开关留在台账里，收尾退出码为 1。
+
+        页面一直是那两行开着——`Device` 的点击只推进假时钟，回读永远没到位。"""
+        p = fake_phone(stages=[(0.0, LIST_PAGE)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "recipe.toml")
+            path.write_text('model = "x"\nmodels = ["x"]\n[[segment]]\nname = "a"\nops = [{kind = "off", page = "设置·广告服务", page_wide = true}]\n', encoding="utf-8")
+            scope, _ = load_recipe(p, path, [])
+        self.assertEqual(p.missed, [("设置·广告服务", "个性化推荐"), ("设置·广告服务", "猜你喜欢")])
+        with patch("builtins.print"):
+            self.assertEqual(fast.report_run(scope, p), 1)
+
+    def run_script(self, page):
+        """在假设备上让 `execute()` 走一遍 `run` 分支：临时脚本 + 临时备份目录。"""
+        clock = Clock()
+        install_clock(fast, clock)
+        p = fake_phone(clock=clock, stages=[(0.0, page)])
+        out, code = io.StringIO(), 0
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "recipe.toml")
+            path.write_text('model = "x"\nmodels = ["x"]\n[[segment]]\nname = "a"\nops = [{kind = "off", page = "设置·广告服务", page_wide = true}]\n', encoding="utf-8")
+            with patch.dict(os.environ, {"AAC_BACKUPS": tmp}), contextlib.redirect_stdout(out):
+                try:
+                    fast.execute(p, "run", [str(path)])
+                except SystemExit as e:
+                    code = e.code
+        return code, out.getvalue()
+
+    def test_the_run_branch_turns_the_ledger_into_a_failing_rc(self):
+        """收尾那一句 `if report_run(g, p): sys.exit(1)` 本身由这条守住（#788）。"""
+        code, printed = self.run_script(LIST_PAGE)
+        self.assertEqual(code, 1)
+        self.assertIn("没拨动的开关：2 个（设置·广告服务 · 个性化推荐、设置·广告服务 · 猜你喜欢）", printed)
+
+    def test_the_run_branch_stays_quiet_when_every_switch_is_closed(self):
+        code, printed = self.run_script(CLOSED_PAGE)
+        self.assertEqual(code, 0)
+        self.assertNotIn("没拨动的开关", printed)
+
+
+class ScreenGoneTests(unittest.TestCase):
+    def test_a_gone_background_screen_is_not_reported_as_a_reader_failure(self):
+        """#674：屏已经没了不是读屏服务坏了，别把用户指去关别的客户端。"""
+        gone = fast.u2.exceptions.UiAutomationError("后台屏意外关闭（建屏进程已退出），这一步无法继续")
+        with patch.object(phone_connection, "connect", side_effect=gone):
+            with self.assertRaises(RuntimeError) as caught:
+                fast.Phone("S", log=False)
+        self.assertIn("那块屏已经关了", str(caught.exception))
+        self.assertNotIn("读屏服务（UiAutomation）启动失败", str(caught.exception))
+
+    def test_a_gone_screen_found_on_the_first_read_gets_the_same_sentence(self):
+        """#928：connect() 成功、紧接着的第一次读屏才发现屏没了，结局与 #674 同形，并且要关掉 reader。"""
+        for message in ("显示 7 不存在（这块屏已经没了）",
+                        "后台屏意外关闭（建屏进程已退出），这一步无法继续"):
+            reader = GoneOnFirstRead(message)
+            with self.assertRaises(RuntimeError) as caught:
+                fast.Phone("S", log=False, reader=reader)
+            self.assertIn("那块屏已经关了", str(caught.exception), message)
+            self.assertIn("本次未点击开关", str(caught.exception), message)
+            self.assertNotIn("读屏服务（UiAutomation）启动失败", str(caught.exception))
+            self.assertTrue(reader.closed, f"首读失败也要关掉 reader：{message}")
+
+    def test_a_broken_reader_on_the_first_read_still_points_at_the_reader_service(self):
+        """不是屏没了的那种首读失败仍要说读屏服务起不来，别把用户指去重试后台屏。"""
+        reader = GoneOnFirstRead("UiAutomation 被别的无障碍服务占用")
+        with self.assertRaises(RuntimeError) as caught:
+            fast.Phone("S", log=False, reader=reader)
+        self.assertIn("读屏服务（UiAutomation）启动失败", str(caught.exception))
+        self.assertTrue(reader.closed)
+
+    def test_a_dead_command_service_on_the_first_read_is_still_a_disconnect(self):
+        """#731：命令服务断开要以消息为证据判成断线，不能被首读那一层包成「读屏服务启动失败」。"""
+        reader = GoneOnFirstRead("命令服务断开")
+        with patch.object(fast.adb_link, "ON_PHONE", True):
+            with self.assertRaises(fast.adb_link.DeviceLost) as caught:
+                fast.Phone("S", log=False, reader=reader)
+        self.assertIn("连接断开了", str(caught.exception))
+        self.assertTrue(reader.closed)
+
+    def test_a_slow_first_read_is_still_one_unfinished_step(self):
+        """#731：读屏请求超时只是这一步没成，不是读屏服务起不来。"""
+        reader = GoneOnFirstRead("读屏请求超时（30 秒）")
+        with self.assertRaises(RuntimeError) as caught:
+            fast.Phone("S", log=False, reader=reader)
+        self.assertEqual(str(caught.exception), "这一步没有完成：读屏请求超时（30 秒）")
+        self.assertTrue(reader.closed)
+
+
+class GoneOnFirstRead:
+    """假读屏：connect() 成功，第一次问尺寸时才失败（#928）。
+
+    不进 fixtures：`phone_stub()` 绕开 `Phone.__init__` 造对象，而这两组用例要跑的正是构造处的翻译。
+    """
+
+    def __init__(self, message):
+        self.message, self.closed, self.settings = message, False, {}
+        self.shell = lambda *a, **k: None
+
+    def window_size(self):
+        raise fast.u2.exceptions.UiAutomationError(self.message)
+
+    def close(self):
+        self.closed = True
 
 
 if __name__ == "__main__":

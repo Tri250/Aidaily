@@ -7,11 +7,9 @@
 进了子页回不去时：有界重试返回 → 重进设置页恢复 → 仍失败就明确中断本 App，不死循环。
 """
 import re, sys, time, os
-for _st in (sys.stdout, sys.stderr):
-    try:
-        _st.reconfigure(encoding="utf-8", errors="replace")   # Windows 控制台默认不是 UTF-8
-    except Exception:
-        pass
+from stdio import use_utf8_console
+
+use_utf8_console()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fast import Phone
 
@@ -19,13 +17,22 @@ AD = re.compile(r"广告|推荐|推送|营销|资讯|热搜|热点|热榜|热门
 ENTRY_SKIP = re.compile(r"侧边栏|返回|关于|检查更新|版本|清单|协议|声明|帮助|客服|反馈|退出|注销|账号|缓存|清除|恢复默认|备案|许可|开源")
 ME = ("我的", "我", "个人中心", "更多")
 SET = ("设置", "设置中心")
+# 不给包名时的厂商 App 粗筛：认错只是多探一个 App，不产出入口条目。
+VENDOR = re.compile(r"^(com\.(hihonor|honor|huawei|oplus|coloros|heytap|nearme|oppo|vivo|bbk|iqoo|miui|xiaomi|mi"
+                    r"|android\.browser|freeme|zhuoyi|feimi|droi)|cn\.honor)")
+
+
+def vendor_packages(listed):
+    """启动器列表里厂商 App 的包名：`cmd package query-activities --brief` 的输出按 `包名/页面` 一行一条。"""
+    return sorted({line.strip().split("/")[0] for line in listed.splitlines()
+                   if "/" in line and VENDOR.match(line.strip())})
 
 
 def entries(p, pkg):
     """当前页可点的文字条目（不带开关的行），作为子页候选。pkg=这一页属于哪个 App。"""
     sw_rows = {xy[1] // 60 for _, _, xy in p.switches()}
     out = []
-    for t, (l, tp, r, b), n in p.texts():
+    for t, (l, tp, _r, b), n in p.texts():
         cy = (tp + b) // 2
         if len(t) > 12 or len(t) < 2 or cy < p.H * 0.1 or ENTRY_SKIP.search(t) or cy // 60 in sw_rows:
             continue
@@ -98,7 +105,7 @@ def explore(p, pkg, rows):
                       f"{'失败：' + err if err else '后页面也不对'}，本 App 探路到此为止，换下一个 App）")
                 break
             home = now                      # 重进后落点可能和首次不同：以实际页面为准
-    p.d.app_stop(pkg)
+    p.app_stop(pkg)
 
 
 def main():
@@ -106,10 +113,10 @@ def main():
     p = Phone(a[1], log=False)
     pkgs = a[2:]
     if not pkgs:
-        vendor = re.compile(r"^(com\.(hihonor|honor|huawei|oplus|coloros|heytap|nearme|oppo|vivo|bbk|iqoo|miui|xiaomi|mi|android\.browser)|cn\.honor)")
-        out = p.d.shell("cmd package query-activities --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER").output
-        pkgs = sorted({l.strip().split("/")[0] for l in out.splitlines() if "/" in l and vendor.match(l.strip())})
-    model = p.d.shell("getprop ro.product.model").output.strip()
+        pkgs = vendor_packages(p.shell(
+            "cmd package query-activities --brief -a android.intent.action.MAIN"
+            " -c android.intent.category.LAUNCHER"))
+    model = p.shell("getprop ro.product.model").strip()
     rows, t0 = [], time.time()
     for pk in pkgs:
         try:

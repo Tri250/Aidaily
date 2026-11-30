@@ -14,6 +14,42 @@ else:                               # 打包件与 `python gui/launch.py`：没�
     import app
 
 
+CLI_PROGRAM = "aac-cli"
+
+USAGE = """\
+用法：aac-cli --cli run.py <命令>
+
+  aac-cli --cli run.py --help               查看全部命令
+  aac-cli --cli run.py devices              列出已连接的手机
+  aac-cli --cli run.py -s <序列号> check     检测指定手机
+
+要打开窗口请运行 AndroidAdCleaner。
+"""
+
+
+def is_cli_program(executable=None):
+    """跑的是不是打包出来的命令行程序。两个 exe 共用本文件，可执行文件基名是唯一的区别
+    （`gui/windows.spec`）；以解释器运行时没有这个区别，按窗口程序处理（#573）。"""
+    return Path(sys.executable if executable is None else executable).stem.lower() == CLI_PROGRAM
+
+
+def dispatch(argv, executable=None):
+    """这次启动去哪：'cli' 转发给引擎、'help' 打用法、'usage' 报用法错、'window' 起窗口。"""
+    if argv == ["--smoke-harmony"]:
+        return "harmony-smoke"
+    if len(argv) == 2 and argv[0] == "--apply-update":
+        return "update"
+    if len(argv) > 1 and argv[0] == "--cli":
+        return "cli"
+    if not is_cli_program(executable):
+        return "window"
+    # 打包冒烟用命令行程序起隐藏窗口做 GUI 验证（`gui/smoke_test.py`），
+    # 这两个开关必须继续走窗口分支，否则标签构建会卡在冒烟（#573）。
+    if any(flag in argv for flag in ("--smoke-gui", "--debug")):
+        return "window"
+    return "help" if argv[:1] in (["-h"], ["--help"]) else "usage"
+
+
 def smoke_gui(window, result):
     """验证本地页面、图片、JS→Python 桥和模拟失败提示；不连接或修改手机。"""
     try:
@@ -46,6 +82,13 @@ def smoke_gui(window, result):
                 })()""")
                 if not hint_ok:
                     raise RuntimeError("读屏冲突排查提示未显示")
+                # 只渲染合成状态，不枚举或操作鸿蒙手机。
+                window.evaluate_js("""S.deviceKind='harmony'; H={phase:'idle',mode:'clean',device:{name:'鸿蒙测试机'},
+                    can_restore:true,segments:[{id:'ads',name:'系统广告',status:'waiting',rows:[
+                    {title:'个性化广告',want:false,result:''}]}]}; renderHarmony();""")
+                harmony_ok = window.evaluate_js("!!document.querySelector('#harmony-segments input') && document.querySelector('main').textContent.includes('还原改动')")
+                if not harmony_ok:
+                    raise RuntimeError("鸿蒙功能界面未显示")
                 result["ok"] = True
                 print("GUI smoke: file 页面、教程图片、JS API 桥、读屏失败排查提示通过；未启动 HTTP 服务", flush=True)
                 return
@@ -58,28 +101,61 @@ def smoke_gui(window, result):
 
 
 def main():
-    if len(sys.argv) > 2 and sys.argv[1] == "--cli":
+    action = dispatch(sys.argv[1:])
+    if action == "harmony-smoke":
+        app._fix_stdio()
+        if __package__:
+            from . import harmony_engine
+        else:
+            import harmony_engine
+        import subprocess
+        hdc = harmony_engine.find_hdc()
+        result = subprocess.run([hdc, "version"], capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", timeout=20, check=True, **harmony_engine._no_window())
+        segments = harmony_engine.load_segments()
+        count = sum(len(page['targets']) for segment in segments for page in segment['pages'])
+        if not result.stdout.strip() or count != 13 or len(segments) != 7:
+            raise RuntimeError("鸿蒙随包工具或规则不完整")
+        print(f"Harmony smoke: HDC {result.stdout.strip()} / {len(segments)} 组 / {count} 项；未连接手机")
+        return
+    if action == "update":
+        sys.exit(app.update_install.apply_update(sys.argv[2]))
+    if action == "cli":
         app.cli_main(); return
+    if action != "window":
+        app._fix_stdio()                # 控制台默认 GBK/cp1252，中文用法会报编码错
+        if action == "help":
+            print(USAGE); sys.exit(0)
+        print(USAGE, file=sys.stderr); sys.exit(2)
     import webview
     api = app.client_api()
     smoke = "--smoke-gui" in sys.argv
     if smoke:
         app._fix_stdio()
         api.adb = None                     # 不枚举真机，不自动下载 adb
+        api.harmony_bridge.enabled = False
     result = {"ok": False}
     # 明确 file://：裸文件路径会启动 Bottle HTTP 服务，部分 Windows 环境回环连接超时（#18）。
     url = Path(app.BASE, "gui", "web", "index.html").resolve().as_uri()
     w = webview.create_window(app.APP_NAME, url, js_api=api, hidden=smoke,
                               width=1080, height=780, min_size=(900, 640))
+    api.updater.installer.close = w.destroy
+    def closing():
+        if api.harmony_bridge.close_if_idle():
+            return True
+        if w.create_confirmation_dialog('鸿蒙任务还没结束', '停止任务并关闭？会等当前开关回读和原状态保存完成后再退出。'):
+            api.harmony_bridge.close_when_done(w.destroy)
+        return False
+    w.events.closing += closing
     options = {"debug": "--debug" in sys.argv, "http_server": False}
     if smoke:
         options.update(func=smoke_gui, args=(w, result))
     if app.IS_WIN:
         try:
             webview.start(gui="edgechromium", **options)
-        except Exception as e:      # 启动失败：缺 WebView2、程序文件被 MOTW 拦、其他（#228）
+        except Exception as e:      # 启动失败：缺 WebView2、MOTW 拦、dll 被判成远程来源、其他（#228、#597）
             if smoke:
-                print(f"startup: {app.winpreflight.describe(app.BASE)}", flush=True)
+                print(f"startup: {app.winpreflight.describe(app.BASE, error=e)}", flush=True)
                 raise
             app.startup_failed(e)
     else:

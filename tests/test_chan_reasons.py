@@ -1,11 +1,11 @@
-"""渠道扫描的判定理由（FR-07 计划可解释）：勾与不勾都要说得出依据。"""
+"""渠道扫描的判定理由（ADR-0046 FR-07 计划可解释，随 v0.4.5 对齐移植）：勾与不勾都要说得出依据。"""
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tool"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 from fixtures import FakeRunner
 from gui import app

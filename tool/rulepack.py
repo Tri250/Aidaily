@@ -107,7 +107,7 @@ def verify_manifest(manifest_path, root):
         with open(manifest_path, encoding="utf-8") as f:
             lines = [line.strip() for line in f if line.strip()]
     except OSError as e:
-        raise _bad(f"清单读不到：{e}")
+        raise _bad(f"清单读不到：{e}") from e
     if not lines:
         raise _bad("清单是空的")
     for line in lines:
@@ -135,7 +135,7 @@ def _sha256(fn):
             for chunk in iter(lambda: f.read(65536), b""):
                 h.update(chunk)
     except OSError as e:
-        raise _bad(f"{fn} 读不到：{e}")
+        raise _bad(f"{fn} 读不到：{e}") from e
     return h.hexdigest()
 
 
@@ -159,9 +159,9 @@ def load(path, manifest_path=None):
         with open(path, encoding="utf-8") as f:
             pack = json.load(f)
     except OSError as e:
-        raise _bad(f"规则包读不到：{e}")
+        raise _bad(f"规则包读不到：{e}") from e
     except json.JSONDecodeError as e:
-        raise _bad(f"规则包不是合法 JSON：{e}")
+        raise _bad(f"规则包不是合法 JSON：{e}") from e
     return validate(pack)
 
 

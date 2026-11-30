@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>安卓去广告</title>
+<title>肉呆去广告</title>
 <style>
 :root{
   --bg:#f5f6f8; --panel:#ffffff; --side:#eef0f4; --text:#1d1f23; --sub:#6b7280; --line:#e3e6eb;
@@ -21,7 +21,7 @@ html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
 .app{display:grid;grid-template-columns:220px 1fr;height:100vh}
 aside{background:var(--side);border-right:1px solid var(--line);padding:22px 14px;display:flex;flex-direction:column;gap:4px}
 .brand{font-weight:700;font-size:17px;padding:0 10px 18px;display:flex;align-items:center;gap:8px}
-.brand i{width:26px;height:26px;border-radius:7px;background:var(--accent);display:inline-grid;place-items:center;color:#fff;font-style:normal;font-size:14px}
+.brand img{width:26px;height:26px;border-radius:7px}
 .step{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:8px;color:var(--sub);cursor:default}
 .step b{width:22px;height:22px;border-radius:50%;border:1.5px solid var(--line);display:grid;place-items:center;font-size:12px;font-weight:600}
 .step.on{background:var(--panel);color:var(--text);font-weight:600}
@@ -72,7 +72,6 @@ label.chk small{color:var(--sub);display:block}
 .chan table{width:100%;border-collapse:collapse;font-size:13px}
 .chan td{padding:6px 10px;border-bottom:1px solid var(--line)}
 .chan td.pkg{color:var(--sub);font-family:var(--mono);font-size:12px}
-.chan td .why{color:var(--sub);font-size:12px}
 .chan td.appname{font-weight:500}
 .chan th{position:sticky;top:0;background:var(--panel);text-align:left;font-weight:500;color:var(--sub);font-size:12px;padding:6px 10px;border-bottom:1px solid var(--line)}
 .bar{height:8px;background:var(--line);border-radius:99px;overflow:hidden}
@@ -101,7 +100,7 @@ pre.report{background:var(--log);color:var(--logtext);font-family:var(--mono);fo
 <body>
 <div class="app">
   <aside>
-    <div class="brand"><i>净</i>安卓去广告</div>
+    <div class="brand"><img src="img/logo.png" alt="">肉呆去广告</div>
     <div class="step" data-s="1"><b>1</b>连接手机</div>
     <div class="step" data-s="2"><b>2</b>检测</div>
     <div class="step" data-s="3"><b>3</b>选择要关的</div>
@@ -109,11 +108,11 @@ pre.report{background:var(--log);color:var(--logtext);font-family:var(--mono);fo
     <div class="step" data-s="5"><b>5</b>完成</div>
     <div class="side-foot">
       <button class="link" onclick="openRestore()">↺ 还原改动</button>
-      <button class="link" onclick="api.open_path('backups')">📁 打开备份文件夹</button>
+      <button class="link" onclick="api.open_path(S.deviceKind === 'harmony' ? 'harmony' : 'backups')">📁 打开备份文件夹</button>
       <button class="link" onclick="openSettings()">⚙ 设置</button>
       <button class="link" onclick="openFeedback()">💬 反馈问题</button>
-      <button class="link" onclick="api.open_url('https://github.com/Tri250/Aidaily')">？使用说明</button>
-      <button class="link newver hide" id="newver"></button>
+      <button class="link" onclick="api.open_url('https://github.com/rddmwmddr/android-ad-cleaner')">？使用说明</button>
+      <button class="link newver" id="newver" onclick="openUpdates()">检查更新</button>
       <div class="ver" id="ver"></div>
     </div>
   </aside>
@@ -128,28 +127,183 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const main = () => $("#main");
 
+/* 周期性刷新只换内容、不换节点：每 2 秒重建一次，会连用户刚展开的 <details> 和点击落点一起扔掉（#1292）。 */
+function paint(el, html){
+  if (!el || el.__html === html) return;
+  el.__html = html;
+  el.innerHTML = html;
+}
 function setStep(n){
   S.step = n;
   document.querySelectorAll(".step").forEach(e => {
     const k = +e.dataset.s; e.classList.toggle("on", k === n); e.classList.toggle("done", k < n);
   });
 }
-function modal(html, wide){ $("#modalbox").innerHTML = html; $("#modalbox").classList.toggle("wide", !!wide); $("#modal").classList.add("show"); }
-function closeModal(){ $("#modal").classList.remove("show"); }
+function modal(html, wide){ updateVisible = false; $("#modalbox").innerHTML = html; $("#modalbox").classList.toggle("wide", !!wide); $("#modal").classList.add("show"); }
+function closeModal(){ updateVisible = false; $("#modal").classList.remove("show"); }
 
 window.addEventListener("pywebviewready", async () => {
   api = window.pywebview.api;
   ENV = await api.env();
   $("#ver").textContent = "版本 " + ENV.version;
   showConnect();
-  api.latest_version().then(r => {      // 旧版不会自动更新：有新版就在侧栏提示
-    if (!r || !r.version) return;
-    const b = $("#newver");
-    b.textContent = `有新版本 ${r.version}，点这里下载`;
-    b.onclick = () => api.open_url(r.url);
-    b.classList.remove("hide");
-  }).catch(() => {});
+  updateAction("check_update");
 });
+
+/* ---------- 应用内更新 ---------- */
+let updateState = {}, updateVisible = false, updateTimer = null, updateSource = "gitee", updateRequest = 0;
+async function updateAction(method, ...args){
+  const request = ++updateRequest;
+  clearTimeout(updateTimer);
+  try {
+    const state = await api[method](...args);
+    if (request !== updateRequest) return;
+    updateState = state || {};
+    if (state.source) updateSource = state.source;
+    $("#newver").textContent = state.version ? `更新到 ${state.version}` : "检查更新";
+    if (updateVisible) paintUpdate();
+    if (state.busy) updateTimer = setTimeout(() => updateAction("update_state"), 500);
+  } catch(e){
+    if (request !== updateRequest) return;
+    updateState = {...updateState, busy: false, error: String(e)};
+    if (updateVisible) paintUpdate();
+  }
+}
+function openUpdates(){
+  updateVisible = true;
+  paintUpdate();
+  updateAction("update_state");
+}
+function paintUpdate(){
+  const u = updateState, progress = Math.max(0, Math.min(100, Math.round((u.received || 0) * 100 / (u.size || 1))));
+  modal(`<h3>${u.version ? `更新到 ${esc(u.version)}` : "检查更新"}</h3>
+    <p class="lead">当前版本 ${esc(ENV.version)}。更新会保留数据和备份。</p>
+    <label>下载渠道 <select id="update-source" ${u.busy ? "disabled" : ""} onchange="updateSource=this.value">
+      <option value="gitee" ${updateSource === "gitee" ? "selected" : ""}>国内 · Gitee</option>
+      <option value="github" ${updateSource === "github" ? "selected" : ""}>GitHub</option>
+    </select></label>
+    ${u.state === "downloading" ? `<p>正在下载 ${progress}%</p><progress value="${progress}" max="100" style="width:100%"></progress>` : ""}
+    ${u.busy && u.state !== "downloading" ? `<p>${u.state === "checking" ? "正在检查更新…" : "正在准备更新…"}</p>` : ""}
+    ${u.message ? `<p>${esc(u.message)}</p>` : ""}
+    ${u.error ? `<p class="note warn" role="alert">${esc(u.error)}</p>` : ""}
+    ${u.previous_error ? `<p class="note warn">上次更新：${esc(u.previous_error)}</p>` : ""}
+    <p class="lead">安装会关闭并重新打开本程序，请先完成正在进行的去广告或还原操作。</p>
+    <div class="actions">
+      ${u.can_install ? '<button class="btn" onclick="updateAction(\'install_update\')">安装并重启</button>' : u.can_download ? '<button class="btn" onclick="updateAction(\'download_update\',updateSource)">下载更新</button>' : ""}
+      ${u.can_cancel ? '<button class="btn plain" onclick="updateAction(\'cancel_update\')">取消下载</button>' : ""}
+      ${!u.busy ? '<button class="btn plain" onclick="updateAction(\'check_update\')">重新检查</button>' : ""}
+      <button class="btn plain" onclick="closeModal()">稍后</button>
+    </div>`);
+  updateVisible = true;
+}
+
+/* ---------- 鸿蒙：同一窗口、单独的规则与还原记录 ---------- */
+let H = null, pollHarmony = null, harmonyEpoch = 0, harmonyListing = false, harmonyDevices = [];
+const H_STATUS = {waiting:'待执行', running:'进行中', done:'完成', partial:'部分未完成',
+  unreachable:'未找到入口', skipped:'已跳过', interrupted:'未完成'};
+function harmonyOutcome(row){
+  if (row.result === 'changed') return row.want ? '已打开' : '已关闭';
+  if (row.result === 'already') return row.want ? '原本已开' : '原本已关';
+  return {moot:'通知原本已关闭', missing:'未找到', locked:'系统锁定', failed:'未改成'}[row.result] || (row.want ? '打开保护或选项' : '关闭');
+}
+async function refreshHarmonyDevices(){
+  if (S.step !== 1 || harmonyListing) return;
+  harmonyListing = true;
+  const epoch = harmonyEpoch;
+  try {
+    const result = await api.harmony('devices');
+    if (S.step !== 1 || epoch !== harmonyEpoch || !$('#harmonydevbox')) return;
+    harmonyDevices = result.list || [];
+    const box = $('#harmonydevbox'), help = $('#harmonyhelp');
+    /* 说明那段 <details> 常驻在连接页模板里，刷新只切它的显隐与设备列表的内容，不重建它自己（#1292）。 */
+    if (result.error){ paint(box, `<div class="note warn">${esc(result.error)}</div>`); if (help) help.classList.add('hide'); return; }
+    paint(box, harmonyDevices.map((d, i) => `<div class="dev"><div class="ico">📱</div><div class="meta"><b>${esc(d.name || d.model || '鸿蒙手机')}</b><small>${esc(d.model)} · ${esc(d.serial)}</small><span class="tag info">鸿蒙</span> ${d.state === 'Connected' ? d.supported ? '<span class="tag ok">已连接</span>' : '<span class="tag warn">此系统版本暂不支持</span>' : '<span class="tag warn">请在手机上确认信任，或重新插线</span>'}</div>${d.state === 'Connected' && d.supported ? `<button class="btn" onclick="pickHarmony(${i})">用这台</button>` : ''}</div>`).join(''));
+    if (help) help.classList.toggle('hide', harmonyDevices.length > 0);
+  } catch (_) {
+    if (epoch === harmonyEpoch){
+      paint($('#harmonydevbox'), '<div class="note warn">鸿蒙设备检测失败，请重新插线后重试。</div>');
+      const help = $('#harmonyhelp'); if (help) help.classList.add('hide');
+    }
+  } finally { harmonyListing = false; }
+}
+function pickHarmony(index){
+  const device = harmonyDevices[index];
+  if (device) showHarmony(device.serial);
+}
+async function showHarmony(serial){
+  clearInterval(pollDev); clearInterval(pollHarmony);
+  const epoch = ++harmonyEpoch;
+  S.deviceKind = 'harmony'; S.serial = serial; setStep(2);
+  main().innerHTML = '<h1>检测鸿蒙手机</h1><p class="lead">只读取设备信息和已有还原记录。</p><div class="spin"></div>';
+  try {
+    const result = await api.harmony('select', serial);
+    if (epoch !== harmonyEpoch) return;
+    if (result.error) throw new Error(result.error);
+    H = result; renderHarmony();
+  } catch (error) {
+    if (epoch === harmonyEpoch) main().innerHTML = `<h1>未能检测这台手机</h1><div class="note bad">${esc(error.message)}</div><button class="btn plain" onclick="showConnect()">返回连接</button>`;
+  }
+}
+function renderHarmony(){
+  if (!H || S.deviceKind !== 'harmony') return;
+  const running = ['preparing','running'].includes(H.phase), done = H.phase === 'done';
+  setStep(running ? 4 : done ? 5 : 3);
+  const retry = done && H.segments.some(s => ['partial','unreachable','interrupted','waiting'].includes(s.status));
+  main().innerHTML = `<h1>鸿蒙去广告</h1><p class="lead">${esc(H.device.name || H.device.model || '鸿蒙手机')} · ${running ? H.mode === 'restore' ? '正在还原原始设置' : '正在关闭广告与推荐' : done ? '请核对每一项结果' : '选择要调整的设置'}</p>
+    ${!running ? '<div class="note info">规则来自 Pura X Max（HOP-AL10 / 7.0.0.111）实测。其他鸿蒙机型未整轮验证；找不到的入口会标为未完成。保留应用正常功能和服务通知，不替你同意协议。</div>' : ''}
+    <div id="harmony-message">${H.message ? `<div class="note warn">${esc(H.message)}</div>` : ''}</div>
+    ${H.stalled ? '<div class="note warn">这一步耗时较长，请查看手机是否锁屏或弹出提示。可以停止，程序会先完成当前开关的回读和记账。</div>' : ''}
+    <div id="harmony-segments">${H.segments.map(s => `<div class="card"><div class="row" style="justify-content:space-between"><h3>${!running && !done ? `<label class="chk" style="padding:0"><input type="checkbox" value="${esc(s.id)}" checked>${esc(s.name)}</label>` : esc(s.name)}</h3>${running || done ? `<span class="tag ${s.status === 'done' ? 'ok' : s.status === 'running' ? 'info' : 'warn'}">${esc(H_STATUS[s.status] || s.status)}</span>` : ''}</div>${s.note ? `<p class="lead">${esc(s.note)}</p>` : ''}${s.rows.map(row => `<div class="row" style="justify-content:space-between"><span>${esc(row.title)}</span><span class="lead" style="margin:0">${esc(harmonyOutcome(row))}</span></div>`).join('')}</div>`).join('')}</div>
+    ${running ? '<p class="lead">请保持手机解锁，不要同时操作手机。停止会等当前开关的回读和原状态保存完成。</p>' : done ? '<div class="note info">如不再重试，建议在手机上关闭开发者选项和 USB 调试；关闭后不会撤销本次改动。</div>' : '<p class="lead">每次拨动前保存原状态；旧鸿蒙客户端的还原记录会自动沿用。</p>'}
+    <div class="actions" id="harmony-actions">${running ? `<button class="btn danger" onclick="stopHarmony()" ${H.stopping ? 'disabled' : ''}>${H.stopping ? '正在停止…' : '停止'}</button>` : `<button class="btn plain" onclick="showConnect()">换一台</button><button class="btn plain" onclick="harmonyLog()">运行日志</button>${H.can_restore ? '<button class="btn plain" onclick="confirmHarmonyRestore()">还原改动</button>' : ''}${done ? '<button class="btn plain" onclick="openHarmonyDeveloper()">打开开发者选项</button><button class="btn ghost" onclick="showHarmony(S.serial)">重新选择</button>' : '<button class="btn" onclick="startHarmony()">开始去广告</button>'}${retry ? '<button class="btn" onclick="retryHarmony()">仅重试未完成</button>' : ''}`}</div>`;
+}
+let harmonyPolling = false;
+async function refreshHarmony(){
+  if (harmonyPolling || S.deviceKind !== 'harmony') return;
+  harmonyPolling = true;
+  const epoch = harmonyEpoch;
+  try {
+    const state = await api.harmony('poll');
+    if (epoch !== harmonyEpoch) return;
+    H = state; renderHarmony();
+    if (['idle','done'].includes(H.phase)) clearInterval(pollHarmony);
+  } catch (_) {
+    if (epoch === harmonyEpoch && $('#harmony-message')) $('#harmony-message').textContent = '进度暂时读取失败，正在重试。请勿强行关闭程序。';
+  } finally { harmonyPolling = false; }
+}
+async function harmonyRun(action, mode='clean', selected=null){
+  const controls = document.querySelectorAll('#harmony-actions button');
+  controls.forEach(b => b.disabled = true);
+  try {
+    const result = await api.harmony(action, S.serial, mode, selected);
+    if (result.error) throw new Error(result.error);
+    clearInterval(pollHarmony);
+    pollHarmony = setInterval(refreshHarmony, 750);
+    await refreshHarmony();
+  } catch (error) {
+    if ($('#harmony-message')) $('#harmony-message').innerHTML = `<div class="note bad">${esc(error.message)}</div>`;
+    controls.forEach(b => b.disabled = false);
+  }
+}
+function startHarmony(){
+  const selected = [...document.querySelectorAll('#harmony-segments input:checked')].map(x => x.value);
+  return harmonyRun('start', 'clean', selected);
+}
+function retryHarmony(){ return harmonyRun('retry'); }
+async function stopHarmony(){ await api.harmony('stop'); await refreshHarmony(); }
+function confirmHarmonyRestore(){
+  if (!H || ['preparing','running'].includes(H.phase) || !H.can_restore){ modal('<h3>暂时不能还原</h3><p>请等当前任务结束，并确认这台手机有已保存的改动记录。</p><button class="btn plain" onclick="closeModal()">关闭</button>'); return; }
+  modal('<h3>还原鸿蒙改动</h3><p>只恢复这台手机已记录的原始开关状态。之前关闭的广告或推荐可能重新出现。</p><div class="actions"><button class="btn plain" onclick="closeModal()">取消</button><button class="btn" onclick="closeModal();harmonyRun(\'start\',\'restore\')">开始还原</button></div>');
+}
+async function openHarmonyDeveloper(){
+  const result = await api.harmony('developer_options', S.serial);
+  modal(`<h3>关闭开发者选项</h3><p>${esc(result.error || '已打开手机的开发者选项，请你手动关闭总开关。连接断开是正常现象，去广告改动会保留。')}</p><button class="btn plain" onclick="closeModal()">知道了</button>`);
+}
+async function harmonyLog(){
+  const text = await api.harmony('log');
+  modal(`<h3>鸿蒙运行日志</h3><p class="lead">仅包含本轮设置名称和结果，不含设备序列号、账号或页面原文。</p><pre style="max-height:320px;overflow:auto;white-space:pre-wrap">${esc(text || '还没有运行记录')}</pre><div class="actions"><button class="btn plain" onclick="closeModal()">关闭</button><button class="btn" onclick="copyHarmonyLog()">复制日志</button></div>`, true);
+}
+async function copyHarmonyLog(){ await api.copy_text(await api.harmony('log')); }
 
 /* ---------- 1 连接 ---------- */
 const TUT = [
@@ -159,24 +313,52 @@ const TUT = [
   ["dev-4-on.png", "④ 确认最上方的总开关是开着的"],
   ["dev-5-usb.png", "⑤ 打开「USB 调试」。小米还要打开「USB 调试（安全设置）」"],
 ];
-let pollDev = null;
+let pollDev = null, tutSeen = false;
 function showConnect(){
-  setStep(1); clearInterval(pollDev);
+  setStep(1); clearInterval(pollDev); clearInterval(pollHarmony); harmonyEpoch++;
+  S.deviceKind = "android"; S.serial = null; tutSeen = false;
   main().innerHTML = `
     <h1>连接手机</h1>
     <p class="lead">用数据线把手机连到这台电脑。手机要打开开发者模式和 USB 调试。</p>
-    <div class="note info"><b>设备支持范围</b>：支持通过 adb 连接的安卓设备。使用 HDC 的华为原生鸿蒙暂不支持；升级客户端也不会获得鸿蒙适配。荣耀 MagicOS 属于另一种情况，可先连接检测，没有本型号脚本时可自选同品牌参考脚本。</div>
+    <div id="oldver"></div>
+    <div class="note info"><b>设备支持范围</b>：支持安卓手机与纯血鸿蒙手机。安卓和鸿蒙 4 及以前通过 adb 连接；纯血鸿蒙通过随包提供的 HDC 连接，手机上不用安装 App。连接后请在下方选择要操作的手机。</div>
     <div id="adbwarn"></div>
     <div id="adbbox"></div>
     <div id="devbox"></div>
+    <div id="harmonydevbox"></div>
+    <details class="card hide" id="harmonyhelp">
+      <summary>连接鸿蒙手机</summary>
+      <p>在手机「设置 → 关于本机」连点版本号，打开开发者选项和 USB 调试，再用可传数据的数据线连接电脑。信任弹窗需要你在手机上确认。</p>
+    </details>
     <details class="card" id="tutbox">
       <summary>还没打开 USB 调试？看图文教程</summary>
       <div class="tut" style="margin-top:14px">${TUT.map(([f,c]) => `<figure><img src="img/${f}" alt=""><figcaption>${c}</figcaption></figure>`).join("")}</div>
       <p class="lead" style="margin:14px 0 0">插线后：手机下拉通知栏，USB 用途选「传输文件」；弹出「允许 USB 调试吗？」时勾「始终允许」，点「允许」。</p>
     </details>`;
+  oldInstallNotice();
   adbWarning();
-  if (!ENV.adb){ renderAdb(); return; }
-  refreshDevices(); pollDev = setInterval(refreshDevices, 2000);
+  if (!ENV.adb) renderAdb();
+  if (ENV.adb) refreshDevices();
+  if (ENV.harmony) refreshHarmonyDevices();
+  pollDev = setInterval(() => { if (ENV.adb) refreshDevices(); if (ENV.harmony) refreshHarmonyDevices(); }, 2000);
+}
+let oldQueried = false, OLD_INSTALL = "";
+function oldInstallNotice(){
+  /* 免安装版不替换旧名安装，解压后直接双击的用户看不到下载页那句说明，所以在程序里说一次（#872）。 */
+  if (oldQueried){ paintOldInstall(); return; }
+  api.old_install_notice().then(n => {
+    oldQueried = true; OLD_INSTALL = (n && n.text) || "";
+    paintOldInstall();
+  }).catch(() => { oldQueried = true; });
+}
+function paintOldInstall(){
+  const box = $("#oldver");
+  if (box) box.innerHTML = OLD_INSTALL
+    ? `<div class="note warn">${esc(OLD_INSTALL)} <button class="link" onclick="dismissOldInstall()">知道了</button></div>` : "";
+}
+function dismissOldInstall(){
+  OLD_INSTALL = ""; paintOldInstall();
+  api.dismiss_old_install().catch(() => {});
 }
 function adbWarning(){
   /* 手填的 adb 后来被挪走或卸载时，说清楚现在用的是哪一份，不要静默换掉（#311）。 */
@@ -188,7 +370,7 @@ function adbWarning(){
   }).catch(() => {});
 }
 function renderAdb(){
-  $("#adbbox").innerHTML = `<div class="card"><h3>第一次使用：需要 adb 工具</h3>
+  $("#adbbox").innerHTML = `<div class="card"><h3>安卓手机连接工具：adb（鸿蒙手机无需下载）</h3>
     <p class="lead" style="margin:0 0 12px">adb 是 Google 官方的安卓调试工具，用来和手机通信。点下面的按钮下载（约 10 MB）：先从 Google 官网下，下不了再换腾讯云镜像，下完核对文件校验值。下载即表示同意 Android SDK 平台工具的使用条款。</p>
     <div class="row"><button class="btn" id="dlbtn" onclick="dlAdb()">下载 adb</button><span id="dlmsg" class="lead" style="margin:0"></span></div>
     <div class="bar hide" id="dlbar" style="margin-top:12px"><i style="width:0"></i></div>
@@ -198,7 +380,6 @@ async function dlAdb(){
   $("#dlbtn").disabled = true; $("#dlbar").classList.remove("hide");
   await api.download_adb();
   const t = setInterval(async () => {
-    if (!$("#dlmsg")){ clearInterval(t); return; }    // 页面已经离开：不再刷新，别让定时器一直报错
     const d = await api.download_state();
     $("#dlmsg").textContent = d.msg; $("#dlbar i").style.width = d.pct + "%";
     if (d.state === "done"){ clearInterval(t); ENV = await api.env(); showConnect(); }
@@ -209,35 +390,39 @@ async function refreshDevices(){
   if (S.step !== 1) return;
   const r = await api.devices();
   const box = $("#devbox"); if (!box) return;
-  if (r.error && r.error !== "no-adb"){ box.innerHTML = `<div class="note bad">${esc(r.error)}</div>`; return; }
+  if (r.error && r.error !== "no-adb"){ paint(box, `<div class="note bad">${esc(r.error)}</div>`); return; }
   if (!r.list.length){
     if (!S.usbAt || Date.now() - S.usbAt > 8000){     // 只读设备管理器，较慢，8 秒查一次
       S.usbAt = Date.now();
       api.usb_hint().then(h => { S.usbHint = h; const el = $("#usbhint"); if (el){ el.textContent = h; el.classList.toggle("hide", !h); } });
     }
-    box.innerHTML = `<div class="card"><div class="row"><span class="spin"></span><span>正在等待手机……插上数据线后这里会出现你的手机。</span></div>
+    paint(box, `<div class="card"><div class="row"><span class="spin"></span><span>正在等待手机……插上数据线后这里会出现你的手机。</span></div>
       <div id="usbhint" class="note warn ${S.usbHint ? "" : "hide"}" style="margin-top:12px">${esc(S.usbHint || "")}</div>
-      <p class="lead" style="margin:12px 0 0">一直没有出现：换可传数据的数据线，确认 USB 调试授权；退出电脑上的手机助手类软件和安卓模拟器。荣耀 / 华为还要打开「仅充电模式下允许 ADB 调试」；三星在 Windows 上要装三星 USB 驱动。仅支持通过 adb 连接的安卓设备，原生鸿蒙（HarmonyOS NEXT）暂不支持。</p></div>`;
-    $("#tutbox").open = true; return;
+      <p class="lead" style="margin:12px 0 0">一直没有出现：换可传数据的数据线，确认 USB 调试授权；退出电脑上的手机助手类软件和安卓模拟器。荣耀 / 华为还要打开「仅充电模式下允许 ADB 调试」；三星在 Windows 上要装三星 USB 驱动。纯血鸿蒙手机会单独列在下方的鸿蒙设备中。</p></div>`);
+    /* 教程默认展开只在第一次落到「没有设备」时给一次；之后展开与收起都由用户点击决定（#1292）。 */
+    if (!tutSeen){ tutSeen = true; $("#tutbox").open = true; }
+    return;
   }
   S.usbHint = "";
-  box.innerHTML = r.list.map(d => {
+  paint(box, r.list.map(d => {
     let tag, btn = "";
     if (d.state === "device"){ tag = `<span class="tag ok">已连接</span>`; btn = `<button class="btn" onclick='pick(${JSON.stringify(d)})'>用这台</button>`; }
     else if (d.state === "unauthorized") tag = `<span class="tag warn">等待授权</span> <small>请在手机弹窗上勾「始终允许」，点「允许」</small>`;
     else tag = `<span class="tag bad">${esc(d.state)}</span> <small>重新插拔数据线</small>`;
     return `<div class="dev"><div class="ico">📱</div><div class="meta"><b>${esc(d.name || (d.brand + " " + d.model) || d.serial)}</b><small>${esc(d.model)} · ${esc(d.serial)}</small><div style="margin-top:4px">${tag}</div></div>${btn}</div>`;
-  }).join("");
+  }).join(""));
 }
-function pick(d){ clearInterval(pollDev); S.serial = d.serial; S.dev = d; S.chans = null; S.chanNotes = []; showDetect(); }
+function pick(d){ S.deviceKind = "android"; harmonyEpoch++; clearInterval(pollDev); S.serial = d.serial; S.dev = d; S.chans = null; S.chanNotes = []; showDetect(); }
 
 /* ---------- 2 检测 ---------- */
 async function showDetect(){
   setStep(2);
   main().innerHTML = `<h1>检测</h1><p class="lead">读取这台手机的型号、系统版本和广告组件状态。只读，不改任何东西。</p>
     <div class="card"><div class="row"><span class="spin"></span>正在检测……</div></div>`;
-  const st = await api.status(S.serial);
-  if (st.error){ main().innerHTML = `<h1>检测</h1><div class="note bad">检测失败：${esc(st.error)}</div><div class="actions"><button class="btn plain" onclick="showDetect()">重新检测</button><button class="btn plain" onclick="showConnect()">返回</button></div>`; return; }
+  const serial = S.serial;
+  const st = await api.status(serial);
+  if (S.step !== 2 || S.serial !== serial) return;     // 等结果期间已离开检测页或换了手机：不改别人的页面（#662）
+  if (st.error){ main().innerHTML += `<div class="note bad">检测失败：${esc(st.error)}</div><div class="actions"><button class="btn plain" onclick="showConnect()">返回</button></div>`; return; }
   S.status = st;
   const i = st.info, name = i.name || (i.brand + " " + i.model);
   const qa = st.quickapps, qaKeep = qa.filter(q => q.keep).length;
@@ -252,7 +437,7 @@ async function showDetect(){
     <div class="grid">
       <div class="kv"><small>手机</small><span>${esc(name)}</span></div>
       <div class="kv"><small>型号 / 系统</small><span>${esc(i.model)}</span> · ${esc(i.os || i.build)}</div>
-      <div class="kv"><small>机型脚本</small>${!st.recipe ? `<span class="tag info">还没有</span>` : st.recipe_ref ? `<span class="tag info">有同品牌参考</span>` : st.recipe_ok ? `<span class="tag ok">有，版本一致</span>` : `<span class="tag warn">有，系统版本不同</span>`}</div>
+      <div class="kv"><small>机型脚本</small>${!st.recipe ? `<span class="tag info">还没有</span>` : st.recipe_ref ? `<span class="tag info">有同品牌参考</span>` : !st.recipe_build ? `<span class="tag info">有，录制版本未标</span>` : st.recipe_ok ? `<span class="tag ok">有，版本一致</span>` : `<span class="tag warn">有，系统版本不同</span>`}</div>
       <div class="kv"><small>快应用</small>${qa.length ? `<span>${qa.length} 个组件</span> ${qa.every(q => q.closed || q.keep) ? `<span class="tag ok">已关闭${qaKeep ? `（保留 ${qaKeep} 个系统组件）` : ""}</span>` : `<span class="tag warn">开着</span>`}` : `<span>没有检测到</span>`}</div>
       <div class="kv"><small>广告组件</small>${st.ads.length ? `<span>${st.ads.length} 个</span> ${st.ads.every(a => a.suspended) ? `<span class="tag ok">已挂起</span>` : `<span class="tag warn">在运行</span>`}` : `<span>没有已知的</span>`}</div>
       <div class="kv"><small>开发者模式</small><span>开着</span></div>
@@ -264,12 +449,14 @@ async function showDetect(){
 }
 
 const CHECKLIST = {OPPO: "OPPO-ColorOS.md", ONEPLUS: "OPPO-ColorOS.md", REALME: "OPPO-ColorOS.md", HONOR: "荣耀-MagicOS.md",
-  XIAOMI: "小米-HyperOS.md", REDMI: "小米-HyperOS.md", POCO: "小米-HyperOS.md", VIVO: "vivo-OriginOS.md", IQOO: "vivo-OriginOS.md"};
-const CHECKLIST_NAME = {"OPPO-ColorOS.md": "OPPO / ColorOS ", "荣耀-MagicOS.md": "荣耀 / MagicOS ", "小米-HyperOS.md": "小米 / HyperOS ", "vivo-OriginOS.md": "vivo / OriginOS "};
+  XIAOMI: "小米-HyperOS.md", REDMI: "小米-HyperOS.md", POCO: "小米-HyperOS.md", VIVO: "vivo-OriginOS.md", IQOO: "vivo-OriginOS.md",
+  HUAWEI: "华为-HarmonyOS.md", SAMSUNG: "三星-OneUI.md", MEIZU: "魅族-Flyme.md", COOLPAD: "FreemeOS.md", "5G": "FreemeOS.md"};
+const CHECKLIST_NAME = {"OPPO-ColorOS.md": "OPPO / ColorOS ", "荣耀-MagicOS.md": "荣耀 / MagicOS ", "小米-HyperOS.md": "小米 / HyperOS ", "vivo-OriginOS.md": "vivo / OriginOS ",
+  "华为-HarmonyOS.md": "华为 / HarmonyOS ", "三星-OneUI.md": "三星 / One UI ", "魅族-Flyme.md": "魅族 / Flyme ", "FreemeOS.md": "酷派 / FreemeOS "};
 function checklistName(brand){ return CHECKLIST_NAME[CHECKLIST[(brand || "").toUpperCase()]] || ""; }
 function openChecklist(){
   const f = CHECKLIST[((S.status && S.status.info.brand) || "").toUpperCase()];
-  api.open_url("https://github.com/Tri250/Aidaily/blob/main/docs/" + encodeURIComponent("清单") + "/" + (f ? encodeURIComponent(f) : "README.md"));
+  api.open_url("https://github.com/rddmwmddr/android-ad-cleaner/blob/main/docs/" + encodeURIComponent("清单") + "/" + (f ? encodeURIComponent(f) : "README.md"));
 }
 
 /* ---------- 3 选择 ---------- */
@@ -295,7 +482,7 @@ async function showChoose(){
       <small>广告常用 hap:// 链接把人跳进快应用。${qaKeepNote}；vivo 优先使用快应用服务开关，其他支持的机型使用挂起。${qaOn.some(q => q.used) ? "检测到近期打开过，确认不是你主动在用。" : "请确认负一屏快递卡片等常用服务不依赖快应用。"}可还原。</small></span></label>`
       : `<p class="lead" style="margin:0">${st.quickapps.length ? "可关闭的快应用组件都已关闭。" : "没有检测到快应用组件。"}</p>`}</div>
     <div class="card"><h3>系统广告组件</h3>${adsOn.length ? adsOn.map(a => `
-      <label class="chk"><input type="checkbox" class="c-ad" value="${esc(a.pkg)}"><span>挂起 <code>${esc(a.pkg)}</code><small>${adName(a.pkg)}。挂起只是暂停运行，可还原，不影响系统更新。</small></span></label>`).join("")
+      <label class="chk"><input type="checkbox" class="c-ad" value="${esc(a.pkg)}"${a.default_on ? " checked" : ""}><span>挂起 <code>${esc(a.pkg)}</code><small>${adName(a.pkg)}。挂起只是暂停运行，可还原，不影响系统更新。</small></span></label>`).join("")
       : `<p class="lead" style="margin:0">${st.ads.length ? "已经挂起。" : "没有已知的广告组件。"}</p>`}</div>
     <div class="note info">执行期间请保持手机亮屏、解锁、插着线，不要碰手机。</div>
     <div class="actions"><button class="btn plain" onclick="showDetect()">上一步</button><button class="btn plain" id="ui-check" onclick="checkUi()">检查读屏连接</button><button class="btn" onclick="go()">开始执行</button></div>`;
@@ -319,7 +506,7 @@ function renderChans(){
   const notes = S.chanNotes.length ? `<div class="note info">${S.chanNotes.map(n => `<div>${esc(n)}</div>`).join("")}</div>` : "";
   if (!S.chans.length){ box.innerHTML = notes + `<p class="lead" style="margin:10px 0 0">未发现已创建且开启的营销候选渠道。新设备或刚重置的设备上，App 可能尚未创建渠道，正常使用后可再次扫描。</p>`; $("#chancount").textContent = ""; return; }
   box.innerHTML = notes + `<div class="row" style="margin-top:10px"><button class="btn plain" onclick="chAll(true)">全选</button><button class="btn plain" onclick="chAll(false)">全不选</button></div>
-    <div class="chan"><table><tr><th></th><th>软件</th><th>通知类别</th><th style="width:34%">判定</th></tr>${S.chans.map((c, k) => `<tr><td style="width:28px"><input type="checkbox" class="ch" data-k="${k}" ${c.checked ? "checked" : ""} onchange="S.chans[${k}].checked=this.checked;chCount()"></td><td class="${c.app ? "appname" : "pkg"}" title="${esc(c.pkg)}">${esc(c.app || c.pkg)}</td><td>${esc(c.name)}</td><td><span class="why">${esc(c.reason || "")}</span></td></tr>`).join("")}</table></div>`;
+    <div class="chan"><table><tr><th></th><th>软件</th><th>通知类别</th><th>判定</th></tr>${S.chans.map((c, k) => `<tr><td style="width:28px"><input type="checkbox" class="ch" data-k="${k}" ${c.checked ? "checked" : ""} onchange="S.chans[${k}].checked=this.checked;chCount()"></td><td class="${c.app ? "appname" : "pkg"}" title="${esc(c.pkg)}">${esc(c.app || c.pkg)}</td><td>${esc(c.name)}</td><td class="lead">${esc(c.reason || "")}</td></tr>`).join("")}</table></div>`;
   chCount();
 }
 function chAll(v){ S.chans.forEach(c => c.checked = v); renderChans(); }
@@ -358,17 +545,6 @@ async function go(){
       <div class="actions"><button class="btn plain" onclick="closeModal()">返回勾选</button><button class="btn" onclick="closeModal();showDone({sec:0,cancel:false,results:[]})">去完成页</button></div>`);
     return;
   }
-  if (plan.ads.length){
-    /* FR-08 高风险项二次确认：挂起系统组件前先看清单，知道一条命令能还原。 */
-    S.pendingPlan = plan;
-    modal(`<h3>挂起这些系统广告组件？</h3><p class="lead" style="margin:0">挂起只是暂停运行，一条命令就能还原（左下角「还原改动」→ 恢复挂起的广告组件），不影响系统更新。要挂起的是：</p>
-      <div class="note info" style="margin-top:10px;font-family:var(--mono);font-size:12px;word-break:break-all">${plan.ads.map(a => esc(a)).join("<br>")}</div>
-      <div class="actions"><button class="btn plain" onclick="closeModal()">取消</button><button class="btn" onclick="closeModal();beginRun(S.pendingPlan)">确认挂起并开始</button></div>`);
-    return;
-  }
-  beginRun(plan);
-}
-async function beginRun(plan){
   const r = await api.start(S.serial, plan);
   if (r.error){ modal(`<h3>没法开始</h3><p>${esc(r.error)}</p><div class="actions"><button class="btn" onclick="closeModal()">好</button></div>`); return; }
   S.plan = plan; S.logNext = 0; showRun();
@@ -381,17 +557,33 @@ function showRun(){
     <div id="pausenote" class="note hide" style="margin-top:12px"></div>
     <div class="log" id="log"></div>
     <div class="actions"><button class="btn plain" id="stopbtn" onclick="api.stop()">停止</button><button class="btn plain" id="pausebtn" onclick="togglePause()">暂停</button></div></div>`;
+  clearInterval(pollJob);                  // 再次进入执行页时旧定时器还在：不停掉就两个一起问（#662）
+  pollSeq++;                               // 上一轮还在路上的结果作废，不要再画进这次（#676）
+  polling = false;
   pollJob = setInterval(tick, 500);
 }
+let polling = false, pollStart = 0, pollSeq = 0;
+const POLL_TIMEOUT = 10000;                // 一次 poll 超过这么久没回来就当它废了，允许重发（#676）
 async function tick(){
-  const r = await api.poll(S.logNext);
-  S.logNext = r.next;
-  const log = $("#log");
-  if (log && r.lines.length){ log.textContent += r.lines.join("\n") + "\n"; log.scrollTop = log.scrollHeight; }
+  // 上一次还没回来就不发下一次：手机上一次常常超过半秒，两次拿同一个 logNext，同一段日志会追加两遍（#662）
+  if (polling && Date.now() - pollStart < POLL_TIMEOUT) return;
+  polling = true; pollStart = Date.now();
+  const mine = ++pollSeq, since = S.logNext;
+  let r;
+  try { r = await api.poll(since); } finally { if (mine === pollSeq) polling = false; }
+  if (mine !== pollSeq) return;            // 已经被后来的一次接管：这一份结果作废，免得倒着画
+  if (S.step !== 4) return;                // 已经到完成页：迟到的这一次不再画
+  // 只有最新那一次能写 S.logNext，所以这里拿到的永远是没画过的那一段；照旧防一手重复
+  if (r.next > S.logNext){
+    const log = $("#log");
+    if (log && r.lines.length){ log.textContent += r.lines.join("\n") + "\n"; log.scrollTop = log.scrollHeight; }
+    S.logNext = r.next;
+  }
   if ($("#jt")){ $("#jt").textContent = r.title ? `第 ${r.idx} / ${r.total} 步：${r.title}` : "准备中……";
     $("#js").textContent = `已用 ${r.sec} 秒`; $("#jb").style.width = (r.total ? (r.idx - (r.running ? 0.5 : 0)) / r.total * 100 : 0) + "%"; }
   showPause(r);
-  if (!r.running && r.results && r.results.length){ clearInterval(pollJob); showDone(r); }
+  // 停在第一步时还没有结果，也要进完成页（#632），不然执行页一直停着、没有出口
+  if (!r.running && r.results && (r.results.length || r.cancel)){ clearInterval(pollJob); pollJob = null; showDone(r); }
 }
 // 暂停在安全的位置生效：一个渠道、机型脚本的一段或一个步骤做完之后。生效前脚本还在点，不能碰手机
 function showPause(r){
@@ -411,101 +603,103 @@ async function togglePause(){
 }
 
 /* ---------- 5 完成 ---------- */
-function summarize(res){
-  const t = res.tail.join("\n");
-  let m;
-  if ((m = t.match(/机型脚本跑完：关了 (\d+) 个，(\d+) 秒/))) return `关了 ${m[1]} 个开关`;
-  if ((m = t.match(/拨了 (\d+) 个/))){ const left = (t.match(/仍开着: (\d+) 个/) || [])[1]; return `关了 ${m[1]} 个渠道` + (left !== undefined ? `，复查仍开着 ${left} 个` : ""); }
-  if (/快应用组件已关闭/.test(t)) return `${(t.match(/已关闭$/gm) || []).length} 个组件已关闭`;
-  if (/快照已存/.test(t)) return "已保存";
-  if ((m = t.match(/插电常亮已改回 (\d+)/))) return `插电常亮已改回 ${m[1]}`;
-  return res.tail.filter(Boolean).slice(-1)[0] || "";
-}
+/* 一步的摘要由后端给（tool/summary.py，#1189）：每条结果只读 x.summary，
+   前端不再自己认日志模式；机器行在算摘要时已经剥掉。 */
+/* 机型脚本验到什么程度：说不说、怎么说都由后端算好（tool/coverage_note.py，两个宿主同一份判据，
+   措辞按宿主分）。界面只按 `coverage_note` 有没有值决定说不说（#1188）。 */
 function showDone(r){
   setStep(5);
   const ok = r.results.every(x => x.rc === 0) && !r.cancel;
   const failed = r.results.some(x => x.rc !== 0 && !x.stopped);   // 点了停止不算出错，不提示上报
+  const retry = r.retry || 0;      // 可重试的步数由后台按结果算好（gui/app.py 的 retryable，#638）
+  const note = r.coverage_note || "";
   if (!r.results.length){ r.results = []; }
-  S.lastResults = r.results;            // 「继续未完成的步骤」按它算还差哪几步
-  const undone = r.results.filter(x => x.rc !== 0 && !x.stopped);
-  const canResume = undone.length > 0 && !!S.plan && !!retryPlan(undone.map(x => x.title));
   main().innerHTML = `<h1>${ok ? "完成" : failed ? "已结束（有步骤没成功）" : "已停止"}</h1><p class="lead">用时 ${r.sec} 秒。去下拉搜索、负一屏、应用商店、浏览器看一眼，确认功能正常。</p>
-    <div class="card ${r.results.length ? "" : "hide"}">${r.results.map(x => `<div class="res"><span class="tag ${x.rc === 0 ? "ok" : x.stopped ? "warn" : "bad"}">${x.skipped ? "跳过" : x.stopped ? "已停止" : x.rc === 0 ? "成功" : "失败"}</span><span class="t">${esc(x.title)}</span><span class="d">${esc(summarize(x))} · ${x.sec} 秒</span>${x.rc !== 0 && !x.stopped && retryPlan([x.title]) ? `<button class="btn plain" onclick="retryOne('${esc(x.title)}')">重试这项</button>` : ""}</div>`).join("")}</div>
-    <div class="card hide" id="ledgerbox"></div>
+    ${retry ? `<div class="row" style="margin-bottom:14px"><button class="btn" onclick="retryRun(this)">重试没成功的步骤（${retry}）</button></div>` : ""}
+    <div class="card ${r.results.length ? "" : "hide"}">${r.results.map(x => `<div class="res"><span class="tag ${x.skipped && x.rc === 0 ? "warn" : x.rc === 0 ? "ok" : x.stopped ? "warn" : "bad"}">${x.skipped ? "跳过" : x.stopped ? "已停止" : x.rc === 0 ? "成功" : "失败"}</span><span class="t">${esc(x.title)}</span><span class="d">${esc(x.summary || "")} · ${x.sec} 秒</span></div>`).join("")}</div>
     ${r.recovery ? `<div class="card" id="ui-recovery"><h3>排查读屏连接</h3><p class="lead">${esc(r.recovery)}</p><div class="actions"><button class="btn plain" onclick="checkUi()">检查读屏连接</button><button class="btn plain" onclick="copyDiagnostics()">复制完整诊断</button></div></div>` : ""}
+    <div class="card hide" id="ledgercard"></div>
+    ${note ? `<div class="note info">${note}</div>` : ""}
     <div class="card"><h3>最后一步：关闭开发者模式</h3>
       <p class="lead" style="margin:0 0 12px">${failed ? "有步骤未成功；若还要排查或重试，请先保留 USB 调试。结束排查后再关闭。" : "核对结果后，若不再使用电脑调试，建议关闭开发者模式和 USB 调试。"}部分银行、支付、游戏 App 检测到它开着会提醒或拒绝运行。<br>关掉<b>不会撤销</b>已经成功的改动。</p>
       <div class="row"><button class="btn" onclick="askDevOff()">帮我关闭</button><button class="btn plain" onclick="selfOff()">我在手机上自己关</button></div></div>
     ${failed ? `<div class="note bad">有步骤没成功。<a href="#" onclick="openReport();return false">上报错误日志</a>（不需要账号，发送前可以看到全部内容），或<a href="#" onclick="openFeedback('bug');return false">到 GitHub 反馈</a>。</div>` : ""}
-    <div class="actions"><button class="btn plain" onclick="retry()">重新检测这台手机</button>${canResume ? `<button class="btn" onclick="resumeUndone()">继续未完成的步骤</button>` : ""}</div>
     <details class="card"><summary>查看完整日志</summary><div class="log" style="height:260px">${esc(document.querySelector("#log")?.textContent || "")}</div></details>`;
-  loadLedger();
+  ledgerCard();                            // 这轮改了什么（ADR-0046）：账本有内容才显示
 }
-/* ---------- 断点续跑 / 失败项重试（FR-09 / FR-10） ----------
-   已成功的步骤不会重跑：按标题把上次没做成的项映射回计划，只重建那几步。
-   「收尾」由后端永远追加，不在计划里。 */
-function retryPlan(titles){
-  const p = S.plan; if (!p) return null;
-  const want = t => titles.includes(t);
-  const plan = {
-    backup: want("存改动前的快照"), model: p.model,
-    steps: want("关闭各 App 里的广告开关") ? p.steps : [], ref: p.ref,
-    channels: want("关闭营销通知") ? p.channels : [],
-    quickapp: want("关闭快应用"), ads: want("挂起广告组件") ? p.ads : [],
-  };
-  if (!plan.backup && !plan.steps.length && !plan.channels.length && !plan.quickapp && !plan.ads.length) return null;
-  return plan;
+
+/* ---------- 完成页的「这次改了什么」（ADR-0046）----------
+   账本由后端在执行结束时写好，这里只读脱敏后的记录；没有条目（没勾、都跳过）就不显示。 */
+function ledgerCard(){
+  const box = $("#ledgercard"); if (!box) return;
+  api.ledger(S.serial).then((r) => {
+    if (!box.isConnected) return;          // 用户已经离开完成页：迟到的结果不再画
+    const rec = r && r.record;
+    const items = (rec && rec.items) || [];
+    if (!items.length){ box.classList.add("hide"); return; }
+    const chans = items.filter(i => i.kind === "channel");
+    const pkgs = items.filter(i => i.kind === "package");
+    const unconfirmed = items.filter(i => String(i.after || "").includes("未确认")).length;
+    box.classList.remove("hide");
+    box.innerHTML = `<h3>这次改了什么</h3>
+      ${unconfirmed ? `<p class="lead" style="margin:6px 0 0">其中 ${unconfirmed} 项没有确认生效；逐条还原前请先核对。</p>` : ""}
+      ${chans.length ? `<p class="lead" style="margin:6px 0 2px">关闭的营销通知（${chans.length} 项）</p><div class="chan"><table>${chans.map(i => `<tr><td class="${i.app ? "appname" : "pkg"}" title="${esc(i.pkg)}">${esc(i.app || i.pkg)}</td><td>${esc(i.name || i.id)}</td><td class="lead">${esc(i.after)}</td></tr>`).join("")}</table></div>` : ""}
+      ${pkgs.length ? `<p class="lead" style="margin:10px 0 2px">挂起的广告组件（${pkgs.length} 项）</p><div class="chan"><table>${pkgs.map(i => `<tr><td class="pkg">${esc(i.pkg)}</td><td class="lead">${esc(i.after)}</td></tr>`).join("")}</table></div>` : ""}
+      <div class="actions"><button class="btn plain" onclick="exportLedger()">导出脱敏清单</button><button class="btn plain" onclick="openLedgerRestore()">逐条还原</button></div>`;
+  }).catch(() => { box.classList.add("hide"); });
 }
-function retryOne(title){
-  const plan = retryPlan([title]);
-  if (!plan){ modal(`<h3>没法重试</h3><p class="lead">这项不在本次计划里（可能是客户端重启后回到完成页）。请「重新检测这台手机」后重做。</p><div class="actions"><button class="btn" onclick="closeModal()">好</button></div>`); return; }
-  S.chans = null; S.chanNotes = [];    // 上次扫描结果已过期
-  beginRun(plan);
+function exportLedger(){
+  api.ledger(S.serial).then((r) => {
+    if (!(r && r.record)) return;
+    const blob = new Blob([JSON.stringify(r.record, null, 1)], {type: "application/json"});
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `变更清单-${r.record.t0 || "ledger"}.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
 }
-function resumeUndone(){
-  const titles = (S.lastResults || []).filter(x => x.rc !== 0 && !x.stopped).map(x => x.title);
-  const plan = retryPlan(titles);
-  if (!plan){ modal(`<h3>没有要继续的步骤</h3><p class="lead">失败或跳过的步骤找不到对应计划（可能是客户端重启后回到完成页）。请「重新检测这台手机」后重做。</p><div class="actions"><button class="btn" onclick="closeModal()">好</button></div>`); return; }
-  S.chans = null; S.chanNotes = [];
-  beginRun(plan);
+
+/* ---------- 逐条还原（ADR-0046 FR-12）：勾选哪些条目就还原哪些，参数只认账本白名单方法 ---------- */
+async function openLedgerRestore(){
+  const r = await api.ledger(S.serial);
+  const rec = r && r.record;
+  if (!rec || !(rec.items || []).length){
+    modal(`<h3>没有可逐条还原的条目</h3><p class="lead">先执行一次去广告，账本会记下每一项改动，之后才能在这里逐条还原。</p><div class="actions"><button class="btn plain" onclick="closeModal()">关闭</button></div>`);
+    return;
+  }
+  S.ledgerItems = rec.items;
+  const rows = rec.items.map((i, k) => i.kind === "channel"
+    ? `<label class="chk"><input type="checkbox" class="li" value="${k}" ${/未确认/.test(String(i.after || "")) ? "" : "checked"}><span>${esc(i.app || i.pkg)} · ${esc(i.name || i.id)}<small>营销通知渠道（${esc(i.after)}）</small></span></label>`
+    : `<label class="chk"><input type="checkbox" class="li" value="${k}" ${/未确认/.test(String(i.after || "")) ? "" : "checked"}><span><code>${esc(i.pkg)}</code><small>广告组件（${esc(i.after)}）</small></span></label>`).join("");
+  modal(`<h3>逐条还原${rec.t0 ? `（${esc(rec.t0)}）` : ""}</h3><p class="lead">勾选要恢复的条目：渠道会重新打开，挂起的组件会解除挂起。「未确认」的条目默认不勾。</p>
+    ${rows}
+    <div class="actions"><button class="btn plain" onclick="closeModal()">取消</button><button class="btn" onclick="restoreChecked()">还原勾选项</button></div>`, true);
 }
-/* ---------- 变更清单（ADR-0014）：这次到底改了什么，每条都能单独还原 ---------- */
-async function loadLedger(){
-  const box = $("#ledgerbox"); if (!box) return;
-  let rec = null;
-  try { const r = await api.ledger(S.serial || ""); rec = r && r.record; } catch(e){}
-  if (!rec){ box.classList.add("hide"); return; }
-  const items = rec.items || [];
-  const cnt = (arr, s) => arr.filter(i => i.after === s).length;
-  const chans = items.filter(i => i.kind === "channel"), pkgs = items.filter(i => i.kind === "package");
-  box.innerHTML = `<h3>这次改了什么</h3>
-    <p class="lead" style="margin:0 0 8px">共 ${items.length} 条改动${chans.length ? `：营销通知 ${cnt(chans, "已关")}/${chans.length} 条已关（${cnt(chans, "未确认")} 条未确认）` : ""}${pkgs.length ? `；广告组件 ${cnt(pkgs, "已挂起")}/${pkgs.length} 个已挂起` : ""}。每一条都能在「还原改动」里单独恢复${items.some(i => i.after !== "已关" && i.after !== "已挂起") ? "；标「未确认」的条目要先在手机上核实" : ""}。</p>
-    ${items.length ? `<details><summary>逐条查看</summary><div class="chan" style="margin-top:8px"><table><tr><th>类别</th><th>条目</th><th>改成了</th></tr>${items.map(i => `<tr><td>${i.kind === "channel" ? "营销通知" : "广告组件"}</td><td title="${esc(i.pkg)}">${esc(i.app || i.name || i.pkg)}${i.id ? ` · ${esc(i.id)}` : ""}</td><td>${esc(i.after)}</td></tr>`).join("")}</table></div></details>` : `<p class="lead" style="margin:0">这次没有可逐条记录的改动。</p>`}
-    <div class="row" style="margin-top:10px"><button class="btn plain" onclick="openRestore()">还原改动</button><button class="btn plain" onclick="exportLedger()">导出脱敏清单</button></div>`;
-  box.classList.remove("hide");
+async function restoreChecked(){
+  const items = [...document.querySelectorAll(".li:checked")].map(x => (S.ledgerItems || [])[Number(x.value)]).filter(Boolean);
+  if (!items.length){ modal(`<h3>没有勾选条目</h3><p class="lead">先勾选要还原的条目。</p><div class="actions"><button class="btn plain" onclick="closeModal()">好</button></div>`); return; }
+  const out = await api.restore_items(S.serial, items);
+  modal(`<h3>逐条还原结果</h3><pre style="max-height:320px;overflow:auto;white-space:pre-wrap">${esc(out || "已完成")}</pre><div class="actions"><button class="btn plain" onclick="closeModal()">关闭</button></div>`, true);
 }
-async function exportLedger(){
-  let rec = null;
-  try { const r = await api.ledger(S.serial || ""); rec = r && r.record; } catch(e){}
-  if (!rec) return;
-  const ok = await api.copy_text(JSON.stringify(rec, null, 2));
-  modal(`<h3>${ok ? "变更清单已复制" : "复制失败"}</h3><p class="lead">${ok ? "手机序列号已替换成 &lt;序列号&gt;，应用与渠道名称保留（还原要用）。可以粘贴给维护者，或自己留档。" : "请稍后再试。"}</p><div class="actions"><button class="btn" onclick="closeModal()">好</button></div>`);
-}
-function retry(){
-  S.chans = null; S.chanNotes = [];    // 上次扫描结果已过期：执行可能已把这些渠道关掉
-  showDetect();
+/* 重试没做成的步骤（#638）：后台按失败段名重排计划，界面只是再走一次执行页。
+   按下就置灰：连点两下时第二次会撞上「已有任务在运行」，那个报错会盖在已经跑起来的重试上。 */
+async function retryRun(button){
+  if (button) button.disabled = true;
+  const r = await api.retry();
+  if (r.error){
+    if (button) button.disabled = false;
+    modal(`<h3>没法重试</h3><p>${esc(r.error)}</p><div class="actions"><button class="btn" onclick="closeModal()">好</button></div>`);
+    return;
+  }
+  S.logNext = 0; showRun();
 }
 function askDevOff(){
   modal(`<h3>关闭开发者模式？</h3><p class="lead">关闭后电脑会和手机断开，这是正常的。以后要还原改动，在手机上重新打开开发者模式即可。</p>
     <div class="actions"><button class="btn plain" onclick="closeModal()">取消</button><button class="btn" onclick="devOff()">关闭</button></div>`);
 }
 async function devOff(){
-  closeModal();
-  const r = await api.dev_off(S.serial);
-  if (r && r.ok === false){
-    modal(`<h3>没有关掉</h3><p class="lead">${esc(r.text || "命令没有跑成。请确认手机还连着、屏幕解锁，稍后再试。")}</p><div class="actions"><button class="btn" onclick="closeModal()">好</button></div>`);
-    return;
-  }
+  closeModal(); await api.dev_off(S.serial);
   modal(`<h3>已关闭</h3><p class="lead">请在手机上打开 设置 → 搜索「开发者选项」，确认总开关是关着的。</p><div class="actions"><button class="btn" onclick="closeModal();showConnect()">好</button></div>`);
 }
 function selfOff(){
@@ -513,9 +707,10 @@ function selfOff(){
 }
 
 /* ---------- 反馈 ---------- */
-const REPO = "https://github.com/Tri250/Aidaily";
+const REPO = "https://github.com/rddmwmddr/android-ad-cleaner";
 const FB = {bug: ["遇到问题", "bug_report.md", "[问题] "], idea: ["功能建议", "feature_request.md", "[建议] "], device: ["适配新机型", "new_device.md", "[新机型] "]};
 async function openFeedback(type){
+  if (S.deviceKind === "harmony"){ await harmonyLog(); return; }
   type = type || "bug";
   const diag = await api.diagnostics();
   modal(`<h3>反馈问题</h3>
@@ -523,7 +718,7 @@ async function openFeedback(type){
     <div class="fb-types">${Object.entries(FB).map(([k, v]) => `<label><input type="radio" name="fbt" value="${k}" ${k === type ? "checked" : ""}>${v[0]}</label>`).join("")}</div>
     <textarea id="fbtext" rows="4" placeholder="发生了什么？你希望怎样？
 比如：执行到「关闭营销通知」时卡住了；或者：希望支持 vivo X200。"></textarea>
-    <label class="chk"><input type="checkbox" id="fbdiag" checked><span>附带诊断信息<small>客户端版本、电脑系统、手机型号和系统版本、执行结果和最近的日志。手机序列号已替换掉，不含应用列表和通知内容。可以在下面修改。</small></span></label>
+    <label class="chk"><input type="checkbox" id="fbdiag" checked><span>附带诊断信息<small>客户端版本、电脑系统、手机型号和系统版本、执行结果和最近的日志；adb 读到 0 台时还有 USB 设备名、硬件 ID 与调试接口登记的 GUID。手机序列号已替换掉，不含应用列表和通知内容。可以在下面修改。</small></span></label>
     <details><summary>查看 / 修改诊断信息</summary><textarea id="fbdiagtext" class="mono" rows="6" style="margin-top:8px">${esc(diag)}</textarea></details>
     <div id="fbmsg" class="note info hide" style="margin-top:12px"></div>
     <div class="actions"><button class="btn plain" onclick="openReport()">没有 GitHub 账号：上报错误日志</button><button class="btn plain" onclick="closeModal()">取消</button><button class="btn" onclick="sendFeedback()">提交到 GitHub</button></div>`, true);
@@ -587,33 +782,19 @@ async function sendFeedback(){
 }
 
 /* ---------- 还原 ---------- */
-async function openRestore(){
+function openRestore(){
+  if (S.deviceKind === "harmony"){ confirmHarmonyRestore(); return; }
   if (!S.serial){ modal(`<h3>先连接手机</h3><p class="lead">还原要连着手机操作。请先在「连接手机」里选中要还原的手机。</p><div class="actions"><button class="btn" onclick="closeModal()">好</button></div>`); return; }
-  let rec = null;
-  try { const r = await api.ledger(S.serial); rec = r && r.record; } catch(e){}
-  S.ledgerItems = (rec && rec.items || []).filter(i => i.undo);   // 只有带还原数据的条目能勾选
-  modal(`<h3>还原改动</h3>
-    <p class="lead" style="margin:0">最近一次执行改了 ${S.ledgerItems.length} 条${rec && rec.model ? `（${esc(rec.model)}）` : ""}。勾选要恢复的条目单独还原，或用下面的大按钮按类别恢复。App 内的开关要按清单路径手动打开。</p>
-    ${S.ledgerItems.length ? `<div class="chan" style="margin-top:10px;max-height:200px"><table><tr><th>恢复</th><th>条目</th><th>改成了</th></tr>${S.ledgerItems.map((i, k) => `<tr><td style="width:28px"><input type="checkbox" class="r-it" data-k="${k}"></td><td title="${esc(i.pkg)}">${esc(i.app || i.name || i.pkg)}${i.id ? ` · ${esc(i.id)}` : ""}</td><td>${esc(i.after)}</td></tr>`).join("")}</table></div>
-      <div class="actions" style="margin-top:8px;justify-content:flex-start"><button class="btn" onclick="restoreItems()">恢复勾选的条目</button></div>` : rec ? `<p class="lead" style="margin:10px 0 0">最近一次执行没有可逐条还原的条目。</p>` : `<p class="lead" style="margin:10px 0 0">还没有执行记录。</p>`}
+  modal(`<h3>还原改动</h3><p class="lead">选一项恢复。App 内的开关要按清单路径手动打开。</p>
     <div style="display:flex;flex-direction:column;gap:10px;margin:14px 0">
       <button class="btn ghost" onclick="restore('quickapp')">恢复快应用</button>
       <button class="btn ghost" onclick="restore('suspend')">恢复挂起的广告组件</button>
-      <button class="btn ghost" onclick="restore('channels')">重新打开关掉的营销通知</button></div>
+      <button class="btn ghost" onclick="restore('channels')">重新打开关掉的营销通知</button>
+      <button class="btn ghost" onclick="openLedgerRestore()">按这次的账本逐条还原…</button></div>
     <div id="rmsg" class="lead" style="white-space:pre-wrap;font-size:12px"></div>
-    <div class="actions"><button class="btn plain" onclick="closeModal()">关闭</button></div>`, true);
+    <div class="actions"><button class="btn plain" onclick="closeModal()">关闭</button></div>`);
 }
 async function restore(w){ $("#rmsg").textContent = "处理中……"; $("#rmsg").textContent = await api.restore(S.serial, w); }
-async function restoreItems(){
-  const items = [];
-  document.querySelectorAll(".r-it:checked").forEach(cb => {
-    const i = (S.ledgerItems || [])[+cb.dataset.k];
-    if (i) items.push(i);
-  });
-  if (!items.length){ $("#rmsg").textContent = "先勾选要恢复的条目。"; return; }
-  $("#rmsg").textContent = "处理中……";
-  $("#rmsg").textContent = await api.restore_items(S.serial, items);
-}
 
 /* ---------- 设置：手动指定 adb（#311） ---------- */
 const ADB_SRC = {manual: "手动指定", downloaded: "客户端下载", system: "系统已安装", none: ""};
@@ -624,18 +805,23 @@ async function openSettings(){
     <label class="lead" for="adbpath" style="display:block;margin:0 0 6px">adb 路径</label>
     <div class="row"><input type="text" id="adbpath" class="mono" placeholder="例如 /Users/你/Software/AndroidSDK/platform-tools/adb"><button class="btn ghost" onclick="browseAdb()">浏览…</button></div>
     <div id="adbmsg" class="note hide" style="margin-top:12px"></div>
-    <div id="ledstat" style="margin-top:12px"></div>
-    <p class="lead" style="margin:12px 0 0">开发者：某厂大牛马【带娃的小陈工】</p>
+    <div id="ledgerrec" class="hide" style="margin-top:12px"></div>
     <div class="actions"><button class="btn plain" onclick="clearAdb()">恢复自动查找</button><button class="btn plain" onclick="closeModal()">关闭</button><button class="btn" onclick="saveAdb()">保存</button></div>`);
   renderAdbInfo(await api.adb_info());
-  loadLedgerStat();
+  ledgerRecord();
 }
-function loadLedgerStat(){
-  api.ledger("").then(r => {                 // 最近一次执行，不限手机：本地的执行留痕，不上传
-    const el = $("#ledstat"); if (!el || !r || !r.record) return;
-    const rec = r.record, items = rec.items || [];
-    el.innerHTML = `<div class="note info">执行记录：最近一次是 ${esc(rec.model || "未识别型号")}，${esc(rec.t0)}，共 ${items.length} 条改动，用时 ${rec.elapsed} 秒。明细在左下角「还原改动」。</div>`;
-  }).catch(() => {});
+/* 设置页的执行记录（ADR-0046）：最近一次账本的摘要，没有记录就不显示。 */
+async function ledgerRecord(){
+  const box = $("#ledgerrec"); if (!box) return;
+  try {
+    const r = await api.ledger("");
+    const rec = r && r.record;
+    if (!rec){ box.classList.add("hide"); return; }
+    const items = rec.items || [];
+    const unconfirmed = items.filter(i => String(i.after || "").includes("未确认")).length;
+    box.classList.remove("hide");
+    box.innerHTML = `<h3>执行记录</h3><p class="lead" style="margin:0">最近一次：${esc(rec.t0 || "")} · ${esc(rec.model || "未知机型")} · 改动 ${items.length} 项${unconfirmed ? `（其中 ${unconfirmed} 项未确认生效）` : ""}。完整记录见完成页的「这次改了什么」。</p>`;
+  } catch (e) { box.classList.add("hide"); }
 }
 function renderAdbInfo(info){
   const where = info.path ? `${esc(info.path)}${info.version ? `（版本 ${esc(info.version)}）` : ""}` : "还没有找到 adb";

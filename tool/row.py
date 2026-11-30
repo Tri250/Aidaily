@@ -14,6 +14,10 @@
 """
 import re
 
+# 顶部带阈值归 tool/geometry.py（#1431）：这里显式 re-export，`named_nodes` 的默认值与
+# `summary()` 都取它，`from row import TOP_BAND` 的老调用点不必改。
+from geometry import SHORT_CONTAINER_MAX, TOP_BAND as TOP_BAND
+
 BOUNDS = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
 LISTS = re.compile(r"ListView|RecyclerView|ScrollView", re.I)
 SWITCH_ROW_DEPTH = 6
@@ -24,6 +28,17 @@ SKELETON_NODES = 80        # 一份骨架的节点上限：一屏朴素全量 18
 SKELETON_BYTES = 4096      # 单份字符上限，与节点上限双保险
 STATE_WORDS = ("开", "关", "已开启", "已关闭", "开启", "关闭", "ON", "OFF",
                "开启，开关", "关闭，开关", "已开启，开关", "已关闭，开关", "开启，按钮", "关闭，按钮")
+# vivo 把开关状态拼进标题尾部：「个性化推荐，开启」关掉后变「个性化推荐，关闭」，按原标题
+# 核对会扑空（#565）。与 STATE_WORDS 同一份词表派生的后缀（全角/半角逗号 + 状态词）：
+# 只剥「，状态词」结尾且剥出非空。标题产出处（title_of）统一调用，别处不再各自处理。
+STATE_SUFFIXES = tuple(f"，{word}" for word in STATE_WORDS) + tuple(f",{word}" for word in STATE_WORDS)
+
+
+def strip_state_suffix(title):
+    for suffix in STATE_SUFFIXES:
+        if title.endswith(suffix) and len(title) > len(suffix):
+            return title[:-len(suffix)].rstrip()
+    return title
 
 
 def bounds(node):
@@ -46,6 +61,14 @@ def icon_hit(node):
         return True
     rid = (node.get("resource-id") or "").lower().rsplit("/", 1)[-1]
     return rid.startswith("setting") or "_setting" in rid
+
+
+def residual_note(label, sep="——"):
+    """查找失败时挂在说明后面的那句「屏上还挂着没点掉的确认框「X」」；没有确认框时是空串。
+
+    `label` 是调用方读到的确认按钮文字（`Screen.residual_confirm()`）。这个函数不读屏、不点击——
+    拨动与导航都调用它，导航因此不必认识拨动那一侧（#557、ADR-0033）。"""
+    return f"{sep}屏上还挂着没点掉的确认框「{label}」" if label else ""
 
 
 def ident(node):
@@ -162,13 +185,14 @@ def same_row(a, b, title_a, title_b):
 
 def dedupe(items):
     """同一行只留最靠右的候选：整行可点与行内开关会各读到一个，整行那个的落点是卡片中心。
-    items 与返回都是 [(标题, checked, bounds)]；两列各自成行，都保留。"""
+    items 与返回都是 [(标题, checked, bounds, …)]；前三项之外的东西原样带着走（#608 的标题落点），
+    保留哪一条就留哪一条的。两列各自成行，都保留。"""
     rows = []
     for sw in sorted(items, key=lambda s: (s[2][1] + s[2][3]) // 2):
         if rows and same_line(rows[-1][2], sw[2]):
             if same_row(rows[-1][2], sw[2], rows[-1][0], sw[0]):
                 if (sw[2][0] + sw[2][2]) // 2 > (rows[-1][2][0] + rows[-1][2][2]) // 2:
-                    rows[-1] = sw if sw[0] else (rows[-1][0], sw[1], sw[2])
+                    rows[-1] = sw if sw[0] else (rows[-1][0],) + sw[1:]
             else:
                 rows.append(sw)
         else:
@@ -194,15 +218,59 @@ def own(node, parents, on_screen, max_depth=None):
     return container, boxes
 
 
-def title_of(switch, parents, on_screen, screen_h, max_depth=SWITCH_ROW_DEPTH):
-    """开关所在那一行的标题：往上找到第一个带文字的祖先。容器矮（就是一行）时分不清标题和说明，
-    取最上面那段；容器高（是一整张列表）时取竖直方向离开关最近的文字。
-    行里没有别的文字时，退回开关自己的无障碍标签。"""
+def switch_row(node, parents, depth=SWITCH_ROW_DEPTH):
+    """文字所在的那一行里有开关：这一行是开关，不是导航入口。
+    只看结构：调用方 find() 已经自己筛过可视区域，这里不重复筛。"""
+    _, boxes = own(node, parents, lambda _: True, depth)
+    return any("RadioButton" not in (n.get("class") or "") for n in boxes)
+
+
+def named_nodes(root, parents, on_screen, name, screen_h, top_band=TOP_BAND, systemui_text=False):
+    """按名字筛「可能是这一行」的文字节点：[(文字, bounds, 节点)]。
+
+    与 `Screen.texts()` 同一套取值，再叠三条认行的前置筛选：名字完全相等、顶边不在顶部带
+    （`screen_h * top_band`）内、不是开关本体（checkable="true" 的节点，它的无障碍标签
+    常常也是这个名字）。文字取 text 或 content-desc 去掉首尾空白；同一个控件在 dump 里
+    吐出两次只算一次；`on_screen` 为假的不算（折叠屏合上时留下的另一块屏）；`systemui_text`
+    为假时不算 com.android.systemui 的文字，与 `Screen` 上那个同名读屏开关同义——vivo 的
+    通知页整页挂在那里，`_focus()` 会把它置真。
+
+    纯函数：不读屏、不点击、不认识渠道语义。行高上限、行内开关数、同名行取舍由调用方按
+    `own()` 的结果判定；`parents` 与 `on_screen` 照 `own()` 的入参顺序一并给出，筛选用到
+    后者的可视判定。"""
+    out = []
+    for n in unique(root.iter("node")):
+        if n.get("package") == "com.android.systemui" and not systemui_text:
+            continue
+        text = (n.get("text") or n.get("content-desc") or "").strip()
+        if not text or text != name:
+            continue
+        box = bounds(n)
+        if box[1] < screen_h * top_band or n.get("checkable") == "true" or not on_screen(n):
+            continue
+        out.append((text, box, n))
+    return out
+
+
+def title_label(switch, parents, on_screen, screen_h, max_depth=SWITCH_ROW_DEPTH):
+    """(标题, 标题文字的节点)：往上找到第一个带文字的祖先。容器矮（就是一行）时分不清标题和说明，
+    取最上面那段；容器高（是一整张列表）时取竖直方向离开关最近的文字。两种都不取「贴着另一个开关」的
+    文字——它是别的开关行的标题，本行没有文字时宁可空着（#1448）。
+    行里没有别的文字时标题退回开关自己的无障碍标签，节点为 None——那样的行没有独立的标题可点。"""
     _, t, _, b = bounds(switch)
     cy = (t + b) // 2
     label = (switch.get("text") or switch.get("content-desc") or "").strip().split("\n", 1)[0]
     label = label if label not in STATE_WORDS else ""
-    title, node = "", switch
+
+    def gap(c):
+        # 候选是 (上, 左, 下, 文字, 节点)：竖直距离按上 / 下边界算，跟左边框没有关系
+        return 0 if c[0] <= cy <= c[2] else min(abs(c[0] - cy), abs(c[2] - cy))
+
+    def beside_other(c, others):
+        # 文字的竖直带正好穿过另一个开关的中心线、却不穿过本开关：它是那一行的标题（#1448）
+        return not (c[0] <= cy <= c[2]) and any(c[0] <= oy <= c[2] for oy in others)
+
+    title, node, chosen = "", switch, None
     for _ in range(max_depth):
         # 有自己的可访问标签时，不从包含多个开关的公共列表借用相邻行标题。
         # 这里数的是控件类名里的 Switch（含各家 HwSwitch），问的是「这是不是一张公共列表」；
@@ -219,21 +287,50 @@ def title_of(switch, parents, on_screen, screen_h, max_depth=SWITCH_ROW_DEPTH):
             xl, xt, xr, xb = bounds(x)
             if xb <= xt or not on_screen(x):
                 continue
-            cand.append((xt, xl, xb, tx))
+            cand.append((xt, xl, xb, tx, x))
+        # 本行没有文字时不跨行借别的开关行的标题：华为应用通知页的总开关那一行没有文字，
+        # 同一张卡片里第一个渠道的名字会被当成它的标题，`only 营销通知` 就点中了总开关（#1448）。
+        # 同一水平带上的开关（整行可点 + 行内开关）是这一行自己，不算别的开关行。
+        others = []
+        for x in node.iter("node"):
+            if x is switch or not is_switch(x) or not on_screen(x):
+                continue
+            box = bounds(x)
+            if not same_line(box, (0, t, 0, b)):
+                others.append((box[1] + box[3]) // 2)
+        if others:
+            cand = [c for c in cand if not beside_other(c, others)]
         if cand:
             pl, pt, pr, pb = bounds(node)
-            if pb - pt <= max(screen_h * 0.18, (b - t) * 3):
-                title = min(cand)[3]
+            if pb - pt <= max(screen_h * SHORT_CONTAINER_MAX, (b - t) * 3):
+                best = min(cand, key=lambda c: c[:4])
             else:
-                near = sorted((0 if xt <= cy <= xb else min(abs(xt - cy), abs(xb - cy)), xt, tx)
-                              for xt, xl, xb, tx in cand)
-                if near[0][0] <= max(60, b - t):
-                    title = near[0][2]
+                best = min(cand, key=lambda c: (gap(c), c[0], c[3]))
+                if gap(best) > max(60, b - t):
+                    break
+            title, chosen = best[3], best[4]
             break
         node = parents.get(node)
         if node is None:
             break
-    return title or label
+    return title or label, chosen
+
+
+def title_of(switch, parents, on_screen, screen_h, max_depth=SWITCH_ROW_DEPTH):
+    """开关所在那一行的标题（规则见 `title_label`）。"""
+    # 状态尾缀在产出处剥掉（#565）：plan_switches / off / retry / wrong 拿到的标题
+    # 与状态无关，回读核对不再扑空。
+    return strip_state_suffix(title_label(switch, parents, on_screen, screen_h, max_depth)[0])
+
+
+def title_hit(switch, parents, on_screen, screen_h, max_depth=SWITCH_ROW_DEPTH):
+    """(标题, 标题文字的落点)：点它等于点整行标题。只认行标题的页面点开关本体不拨，
+    `off()` 在回读没变时改点这里（#608）。行里没有独立标题时落点为 None。"""
+    title, node = title_label(switch, parents, on_screen, screen_h, max_depth)
+    if node is None:
+        return strip_state_suffix(title), None
+    l, t, r, b = bounds(node)
+    return strip_state_suffix(title), ((l + r) // 2, (t + b) // 2)
 
 
 def path(node, parents, depth=PATH_DEPTH):
@@ -281,7 +378,7 @@ def summary(root, screen_w, screen_h):
 
     titles = sum(1 for n in nodes if shown(n) and not in_list(n)
                  and (n.get("text") or n.get("content-desc") or "").strip()
-                 and bounds(n)[1] < screen_h * 0.22)
+                 and bounds(n)[1] < screen_h * TOP_BAND)
     switches = sum(1 for n in nodes if shown(n) and is_switch(n))
     anchor = next((n for n in nodes if shown(n) and is_switch(n)), None)
     if anchor is None:

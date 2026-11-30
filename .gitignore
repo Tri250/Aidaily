@@ -3,13 +3,16 @@ __pycache__/
 *.pyc
 .DS_Store
 *.bak*
-.venv/
+.venv
 gui/.venv/
+gui/.venv-x86
 gui/build/
 gui/dist/
 gui/ChineseSimplified.isl
 发布/
 recipes/zztest-*/
+# 运行日志：新布局 `recipes/<家族>/<型号>/`（#1261 之后），旧布局的残留目录也留一条
+recipes/*/*/run-log.txt
 recipes/*/run-log.txt
 # 本机私有：运维记录、服务端部署代码
 CLAUDE.local.md
@@ -19,3 +22,30 @@ CLAUDE.local.md
 # 单机操作工具含个人设备序列号和备份路径，不进入公开源码
 /session_grouped_channels.py
 /session_checkbox_adapter.py
+
+# 前端用例的 jsdom 依赖（按 package-lock.json 用 npm ci 装）
+/node_modules
+
+# 鸿蒙 HDC 只在构建期从 OpenHarmony SDK 下载校验，二进制不入库（gui/hdc_fetch.py）
+/harmony/desktop/vendor/*/hdc
+/harmony/desktop/vendor/*/hdc.exe
+/harmony/desktop/vendor/*/libusb_shared.dylib
+/harmony/desktop/vendor/*/libusb_shared.dll
+
+# 手机版构建产物与本机配置
+android/local.properties
+android/.gradle/
+android/app/build/
+
+# 发版校验清单由 devtools/release_meta.py 在仓库根就地生成，不入库
+SHA256SUMS.txt
+
+# 覆盖率产物与 CI 测试日志：本地一份、CI 两个平台各一份中间数据，合并 job 产 coverage.xml
+.coverage
+coverage-*.data
+coverage.xml
+unittest.log
+
+# mutation 的工作目录与 mutmut 的本地缓存（devtools/mutation.py，可重建）
+/.mutmut/
+/mutants/

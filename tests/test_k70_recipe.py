@@ -1,6 +1,4 @@
 """Redmi K70：系统广告入口、标签识别和回读保护。"""
-import contextlib
-import io
 from pathlib import Path
 import sys
 import unittest
@@ -8,21 +6,19 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tool"))
+sys.path.insert(0, str(ROOT / "tests"))
 import run
+from fixtures import load_recipe
+import recipe_case
 
 
-class K70RecipeTests(unittest.TestCase):
-    def load(self, phone):
-        path = ROOT / "recipes/redmi-23113RKC6C/recipe.py"
-        scope = {"p": phone, "ONLY": ["__no_steps__"]}
-        with contextlib.redirect_stdout(io.StringIO()):
-            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), scope)
-        return scope
+class K70RecipeTests(recipe_case.RecipeSafetyCase):
+    RECIPE = ROOT / "recipes/xiaomi/23113RKC6C/23113RKC6C.toml"
 
     def test_actual_model_selects_own_recipe_and_pins_recorded_build(self):
         path, reference = run.recipe_for("23113RKC6C", "Redmi")
         self.assertFalse(reference)
-        self.assertEqual(Path(path).parent.name, "redmi-23113RKC6C")
+        self.assertEqual(Path(path).parent.name, "23113RKC6C")
         self.assertEqual(run.recipe_meta(path)["build"], "OS3.0.307.0")
         self.assertEqual(run.recipe_meta(path)["steps"],
                          ["系统广告", "应用商店", "手机管家", "下载管理", "主题",
@@ -43,45 +39,6 @@ class K70RecipeTests(unittest.TestCase):
             self.assertTrue(scope["security_tab"]())
         p.click.assert_called_once_with(788, 313)
 
-    def test_missing_target_aborts_without_touching_switches(self):
-        p = Mock()
-        p.switches.return_value = [("其他开关", True, (1, 2))]
-        p.scroll_more.return_value = False
-        scope = self.load(p)
-        with self.assertRaisesRegex(RuntimeError, "未识别全部目标"):
-            scope["close_named"](["个性化广告推荐"], "系统·广告服务")
-        p.off.assert_not_called()
-
-    def test_reverted_switch_is_failure_not_verified(self):
-        p = Mock()
-        p.switches.return_value = [("个性化广告推荐", True, (1, 2))]
-        p.scroll_more.return_value = False
-        scope = self.load(p)
-        with self.assertRaisesRegex(RuntimeError, "回读未确认关闭"):
-            scope["close_named"](["个性化广告推荐"], "系统·广告服务")
-        self.assertEqual(scope["VERIFIED_SWITCHES"], 0)
-
-    def test_already_off_target_is_verified(self):
-        p = Mock()
-        p.switches.return_value = [("个性化广告推荐 个性化广告服务会根据您的喜好进行精准匹配。", False, (1, 2))]
-        p.scroll_more.return_value = False
-        scope = self.load(p)
-        scope["close_named"](["个性化广告推荐"], "系统·广告服务")
-        self.assertEqual(scope["VERIFIED_SWITCHES"], 1)
-        p.off.assert_called_once()
-
-    def test_unrelated_switch_changed_is_not_reported_as_verified(self):
-        p = Mock()
-        p.switches.side_effect = [
-            [("个性化广告推荐", True, (1, 2)), ("其他开关", True, (1, 3))],
-            [("个性化广告推荐", False, (1, 2)), ("其他开关", False, (1, 3))],
-        ]
-        p.scroll_more.return_value = False
-        scope = self.load(p)
-        with self.assertRaisesRegex(RuntimeError, "其他开关状态变化"):
-            scope["close_named"](["个性化广告推荐"], "系统·广告服务")
-        self.assertEqual(scope["VERIFIED_SWITCHES"], 0)
-
 
 class K70ProRecipeTests(unittest.TestCase):
     def run_store(self, switches):
@@ -90,10 +47,7 @@ class K70ProRecipeTests(unittest.TestCase):
         phone.tap.return_value = True
         phone.switches.return_value = switches
         phone.scroll_more.return_value = False
-        scope = {"p": phone, "ONLY": ["应用商店"]}
-        path = ROOT / "recipes/redmi-23117RK66C/recipe.py"
-        with contextlib.redirect_stdout(io.StringIO()):
-            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), scope)
+        scope, _ = load_recipe(phone, ROOT / "recipes/xiaomi/23117RK66C/23117RK66C.toml", ["应用商店"])
         return phone, scope
 
     def test_store_missing_target_aborts_before_toggling_other_settings(self):

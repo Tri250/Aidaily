@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""手机去广告 · 总入口。所有命令都要带 -s <序列号>（adb devices 第一列）。
+"""肉呆去广告 · 总入口。所有命令都要带 -s <序列号>（adb devices 第一列）。
 
   python3 tool/run.py devices                      列出连着的手机、型号、系统版本、有没有现成机型脚本
+  python3 tool/run.py captures [目录]               只读：报失败现场（captures/）占了多少地方，由人手动清
   python3 tool/run.py -s 序列号 check              只读：锁屏、机型脚本匹配、广告包挂起状态
   python3 tool/run.py -s 序列号 ui-check           只读：检查手机读屏服务，不点击任何开关
   python3 tool/run.py -s 序列号 backup             改动前快照，存到 backups/<型号>-<时间>/
   python3 tool/run.py -s 序列号 recipe [段名 …]     跑本机型机型脚本（不带段名=全跑）
+  python3 tool/run.py -s 序列号 adapt survey       只读：拿同家族验证过的直达逐条试入口，报打不开与命中的词
   python3 tool/run.py -s 序列号 adapt explore [包名 …]  只读：探路新机型 → 探路-<型号>.tsv（末列供人工勾选）
   python3 tool/run.py adapt gen 探路-<型号>.tsv      把人工勾选的开关生成 recipe 草稿（不碰手机；草稿≠适配）
   python3 tool/run.py -s 序列号 adapt check 草稿.py  安全模式自检草稿，输出适配报告（找不到就如实说找不到）
   python3 tool/run.py -s 序列号 chan-scan          只读：列出开着的营销通知渠道 → backups/.../channels.tsv
+                                                  加 --reset 先清空「本机 UI 未暴露」名单再扫
   python3 tool/run.py -s 序列号 chan-off 清单.tsv   关掉清单里的渠道
   python3 tool/run.py -s 序列号 chan-on  清单.tsv   还原
   python3 tool/run.py -s 序列号 suspend 包名 …       挂起广告包（先征得机主同意），记录到 backups/.../suspended.txt
@@ -23,19 +26,28 @@
 """
 import glob, json, os, re, subprocess, sys, time
 from pathlib import Path
-for _st in (sys.stdout, sys.stderr):
-    try:
-        _st.reconfigure(encoding="utf-8", errors="replace")   # Windows 控制台默认不是 UTF-8
-    except Exception:
-        pass
+from stdio import use_utf8_console
+
+use_utf8_console()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import adb_link
-import events
 import troubleshooting
+import wait
 from backups import Backups, root_from_env
+from captures import Captures, human_size
+from captures import root_from_env as capture_root
+from entries import FAMILY          # 品牌族只此一份；广告包、参考脚本与版本比较都按它归
+from host import ON_PHONE           # 手机版不写插电常亮（#731）
+from recipe_meta import recipe_id, recipe_meta
+# 选脚本的唯一 owner 是 recipe_pick（#1361）；`version_core` 只为测试的 `run.version_core` 留着。
+from recipe_pick import REFERENCE, build_ok, recipe_for, version_match
+from recipe_pick import version_core as version_core
+import recipe_audit
+import verify_ledger
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.join(ROOT, "tool")
+RECIPES = os.path.join(ROOT, "recipes")
 BACKUPS = root_from_env() or os.path.join(ROOT, "backups")
 
 # 各品牌常见的系统广告包（快应用另列在 QUICKAPP）。只在机主同意后挂起；挂起可一条命令还原。
@@ -46,7 +58,15 @@ AD_PKGS = {
     # 第二个是海外版（global / 俄区等）HyperOS 上同一个系统广告组件的包名，国行没有
     "xiaomi": ["com.miui.systemAdSolution", "com.miui.msa.global"],
     "vivo": [],
+    # 没有确认到可挂起的系统广告包（CPDAY3 的推送渠道挂在 secureguard 上，见 docs/清单/FreemeOS.md）
+    "freeme": [],
 }
+
+# 选择页上默认勾上「挂起」的包（#973）。小米族的 msa 就是去广告目标本身，未挂起时
+# 默认勾上，省掉「首轮主题段被开屏窗抢前台 → 再跑一轮」；其他品牌的这一项要改锁屏 /
+# 服务，维持不勾。显式列包名而不是取 AD_PKGS 整族：给小米族加新包时先想清楚它该不该
+# 跟着默认勾上（tests/test_plan.py 的 DefaultOnTableTests 守着）。
+DEFAULT_ON = frozenset({"com.miui.systemAdSolution", "com.miui.msa.global"})
 
 # 快应用组件：免安装的「轻 App」，广告常用 hap:// 链接把人跳进去。
 # (包名, 名称, 品牌, 是否实测过挂起)
@@ -122,29 +142,100 @@ MSA = "com.miui.systemAdSolution"
 MSA_PKGS = (MSA, "com.miui.msa.global")      # 国行 / 海外版的 msa，挂起后都要断网
 
 
-def msa_net(serial, enable, pkg=MSA):
-    """仅用本系统确实提供的接口；Android 13 等旧系统不伪报断网成功。"""
+CHAIN3_STATES = {"chain:enabled": "enabled", "true": "enabled",
+                 "chain:disabled": "disabled", "false": "disabled"}
+CHAIN3_GLOB = "chain3-setting*.json"
+DEVICE_SERIAL_KEYS = ("ro.serialno", "ro.boot.serialno")
+
+
+def msa_command(help_text, command):
+    return re.search(r"(?m)^\s*" + re.escape(command) + r"(?:\s|$)", help_text) is not None
+
+
+def device_key(serial):
+    """记录用的设备标识。无线调试的 adb serial 是「IP:端口」，重连就变，还原时对不上上一轮。"""
+    return first_nonempty(prop(serial, key) for key in DEVICE_SERIAL_KEYS) or serial
+
+
+def chain3_state(serial):
+    """设备级开关 chain3 的当前值；读不到返回空串（旧系统没有该接口）。"""
+    return CHAIN3_STATES.get(sh_all(serial, "cmd connectivity get-chain3-enabled").strip().lower(), "")
+
+
+def chain3_record(key):
+    """跨多次 backup 找回本设备没还原的原值。快照目录只按型号分，同型号另一台要按设备标识过滤。
+    坏文件跳过：任何一份历史记录损坏都不该把挂起与还原一起带崩。"""
+    for path in sorted(glob.glob(os.path.join(BACKUPS, "*", CHAIN3_GLOB)), reverse=True):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if data.get("serial") == key and data.get("original") in ("enabled", "disabled"):
+            return path, data
+    return None, None
+
+
+def chain3_remember(key, backup, original):
+    """先落盘再改 chain3；重复挂起不覆盖最初原值，否则还原会写回「挂起后」的值。"""
+    path, _ = chain3_record(key)
+    if path is not None:
+        return path
+    path = os.path.join(backup, "chain3-setting.json")
+    if os.path.exists(path):            # 同型号另一台设备占着这个名字，别覆盖它的还原记录
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", key)
+        path = os.path.join(backup, f"chain3-setting-{safe}.json")
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump({"serial": key, "original": original}, f)
+    return path
+
+
+def msa_net(serial, enable, pkg=MSA, chain3=None):
+    """仅用本系统确实提供的接口；Android 13 等旧系统不伪报断网成功。
+
+    chain3 不按包生效（挂起时强制打开），还原要按挂起前的原值写回，不能一律写 false（#945）。
+    chain3=None 表示由本函数读当前值；调用方先读过就传进来，好让落盘早于这次改动。
+    """
     help_text = sh_all(serial, "cmd connectivity help")
     required = ["set-package-networking-enabled", "get-package-networking-enabled"]
     if not enable:
         required += ["set-chain3-enabled", "get-chain3-enabled"]
-    if not all(re.search(r"(?m)^\s*" + re.escape(command) + r"(?:\s|$)", help_text) for command in required):
-        return {"ok": False, "supported": False, "reason": "本系统不支持 msa 断网接口；仅挂起仍可能出现广告"}
+    if not all(msa_command(help_text, command) for command in required):
+        return {"ok": False, "supported": False, "chain3": "",
+                "reason": "本系统不支持 msa 断网接口；仅挂起仍可能出现广告"}
+    if chain3 is not None:
+        original = chain3
+    else:
+        original = "" if enable else chain3_state(serial)
+    if not enable and not original:
+        # 读不到原值就不动设备级开关：改了就没有依据还原（#945）
+        return {"ok": False, "supported": True, "chain3": "",
+                "reason": "读不到 chain3 原值，未更改网络设置"}
+    if enable and original and not msa_command(help_text, "set-chain3-enabled"):
+        original = ""                    # 降级后的系统没有这个接口，按包联网照常还原
     commands = [f"cmd connectivity set-package-networking-enabled {'true' if enable else 'false'} {pkg}"]
     if not enable:
         commands.append("cmd connectivity set-chain3-enabled true")
+    elif original:
+        commands.append("cmd connectivity set-chain3-enabled " + ("true" if original == "enabled" else "false"))
     for command in commands:
         result = sh_all(serial, command)
         if re.search(r"unknown command|exception|permission denial|error|not supported|denied", result, re.I):
-            return {"ok": False, "supported": True, "reason": "系统拒绝更改 msa 网络状态：" + result[-180:]}
+            return {"ok": False, "supported": True, "chain3": original,
+                    "reason": "系统拒绝更改 msa 网络状态：" + result[-180:]}
     result = sh_all(serial, f"cmd connectivity get-package-networking-enabled {pkg}").strip().lower()
     # HyperOS 实机返回「包名:allow/deny」，部分接口返回布尔值；不接受错误信息中的碰巧匹配。
     expected = {"true", f"{pkg}:allow".lower()} if enable else {"false", f"{pkg}:deny".lower()}
-    ok = result in expected
-    if ok and not enable:
-        chain = sh_all(serial, "cmd connectivity get-chain3-enabled").strip().lower()
-        ok = chain in {"chain:enabled", "true"}
-    return {"ok": ok, "supported": True, "reason": "" if ok else "msa 网络状态回读未确认成功"}
+    if result not in expected:
+        return {"ok": False, "supported": True, "chain3": original,
+                "reason": "msa 网络状态回读未确认成功"}
+    if not enable and chain3_state(serial) != "enabled":
+        return {"ok": False, "supported": True, "chain3": original,
+                "reason": "chain3 状态回读未确认成功"}
+    if enable and original and chain3_state(serial) != original:
+        return {"ok": False, "supported": True, "chain3": original,
+                "reason": f"chain3 未回到原值 {original}"}
+    return {"ok": True, "supported": True, "chain3": original, "reason": ""}
 
 
 # 部分 ROM 上 ro.build.version.release 单键读为空，真值在分区属性里（#195：HyperOS 4 /
@@ -161,20 +252,28 @@ def prop(serial, k):
     return sh(serial, f"getprop {k}")
 
 
-def android_release(serial):
-    """按 ANDROID_RELEASE_KEYS 的顺序取第一个非空值，都读不到返回空串。"""
-    for k in ANDROID_RELEASE_KEYS:
-        value = prop(serial, k)
+def first_nonempty(values):
+    for value in values:
         if value:
             return value
     return ""
+
+
+def android_release(serial):
+    """按 ANDROID_RELEASE_KEYS 的顺序取第一个非空值，都读不到返回空串。"""
+    return first_nonempty(prop(serial, k) for k in ANDROID_RELEASE_KEYS)
+
+
+# 设备名的候选属性：同一台手机在不同 ROM 上只暴露其中一个。设备列表与 status-json 都按
+# 这里的顺序取第一个非空，两处显示的名字才不会分叉。
+NAME_PROPS = ("ro.vendor.oplus.market.name", "ro.product.marketname", "ro.product.vendor.marketname")
 
 
 def info(serial):
     return {
         "brand": prop(serial, "ro.product.brand"),
         "model": prop(serial, "ro.product.model"),
-        "name": prop(serial, "ro.vendor.oplus.market.name") or prop(serial, "ro.product.marketname") or prop(serial, "ro.product.vendor.marketname"),
+        "name": first_nonempty(prop(serial, k) for k in NAME_PROPS),
         "build": prop(serial, "ro.build.display.id"),
         "os": prop(serial, "ro.mi.os.version.incremental") or prop(serial, "ro.build.version.opporom")
               or prop(serial, "ro.vivo.os.build.display.id") or prop(serial, "ro.build.version.magic"),
@@ -183,120 +282,8 @@ def info(serial):
     }
 
 
-FAMILY = {"oppo": "oppo", "oneplus": "oppo", "realme": "oppo", "honor": "honor",
-          "xiaomi": "xiaomi", "redmi": "xiaomi", "poco": "xiaomi", "vivo": "vivo", "iqoo": "vivo",
-          "meizu": "meizu"}
-
-
 def ad_packages(brand):
     return AD_PKGS.get(FAMILY.get((brand or "").lower(), ""), [])
-
-
-# 没有本型号脚本时用的同品牌参考脚本。以前取目录名排第一的那份，社区每加一个机型，
-# 别的手机用的参考脚本就可能跟着变（10-28 合并社区机型脚本时发现）；固定成一份经过真机验证的最全的。
-REFERENCE = {"oppo": "oppo-PLP120", "honor": "honor-PNM-AN10", "xiaomi": "xiaomi-M154FF", "vivo": "vivo-V2547DA",
-             "meizu": "meizu-MEIZU 21 Pro"}
-
-# 把脚本 BUILD 或设备版本抽成版本核心时要先切掉的机型名标记（#319）。
-VERSION_MARKER = {"oppo": "_", "vivo": "_A_", "honor": " ", "meizu": "Flyme"}
-
-
-def recipe_meta(path):
-    with open(path, encoding="utf-8") as f:
-        src = f.read()
-    m = re.search(r'^BUILD\s*=\s*"([^"]*)"', src, re.M)
-    models = re.search(r'^MODELS\s*=\s*\[([^\]]*)\]', src, re.M)
-    return {"build": m.group(1) if m else "", "steps": re.findall(r'^@step\("([^"]+)"\)', src, re.M),
-            "models": re.findall(r'"([^"]+)"', models.group(1)) if models else []}
-
-
-def version_core(value, fam):
-    """抽出可比的版本号：切掉机型名、去掉括号。抽不出来返回空串，空值不参与比对。"""
-    v = (value or "").strip()
-    marker = VERSION_MARKER.get(fam)
-    if marker:
-        if marker not in v:
-            return ""
-        v = v.split(marker, 1)[1]
-    return re.sub(r"\(.*$", "", v).strip()
-
-
-def matching_device_version(device_info, core, fam):
-    """设备版本核心以 core 开头的那段原值；core 为空或对不上返回空串。"""
-    if not core:
-        return ""
-    for field in ("build", "os"):
-        raw = (device_info or {}).get(field) or ""
-        if version_core(raw, fam).startswith(core):
-            return raw
-    return ""
-
-
-def version_match(device_info, recorded, fam):
-    """返回和录制版本对得上的那段设备版本；对不上返回空串。只做前缀比较（#319）。
-
-    与 build_ok 不同：这里没标录制版本就算对不上、不参与挑选；build_ok 把没标的当成不告警。
-    """
-    return matching_device_version(device_info, version_core(recorded, fam), fam)
-
-
-def _dir_family(path):
-    return FAMILY.get(os.path.basename(os.path.dirname(path)).split("-", 1)[0].lower(), "")
-
-
-def same_version_family_recipe(allr, fam, preferred, device_info):
-    """同族里挑一份录制版本相同的专用脚本，且不比固定参考窄；挑不到返回 None。
-
-    段数门槛是硬条件：版本对得上但更窄的脚本会让一次运行少关一类广告（#319）。
-    """
-    ref_steps = len(recipe_meta(preferred)["steps"])
-    ranked = []
-    for r in allr:
-        if _dir_family(r) != fam:
-            continue
-        meta = recipe_meta(r)
-        core = version_core(meta["build"], fam)
-        if not matching_device_version(device_info, core, fam):
-            continue
-        if len(meta["steps"]) < ref_steps:
-            continue
-        # 录制得越具体越贴这台；同长度按目录名，不随遍历顺序变。
-        ranked.append((-len(core), os.path.basename(os.path.dirname(r)), r))
-    return sorted(ranked)[0][2] if ranked else None
-
-
-def recipe_for(model, brand="", device_info=None):
-    """返回 (路径, 是否参考)。先找本型号（目录名或脚本里的 MODELS）；没有就找同品牌别的机型，作参考。"""
-    allr = sorted(glob.glob(os.path.join(ROOT, "recipes", "*", "recipe.py")))
-    for r in allr:
-        d = os.path.basename(os.path.dirname(r))
-        if d.endswith("-" + model) or model in recipe_meta(r)["models"]:
-            # 一个型号可能有不同系统版本的实测路径。仅在版本明确匹配时选择变体。
-            if device_info:
-                variants = sorted(glob.glob(os.path.join(os.path.dirname(r), "recipe_*.py")))
-                for variant in variants:
-                    recorded = recipe_meta(variant)["build"]
-                    if recorded and build_ok(device_info, recorded):
-                        return variant, False
-            return r, False
-    fam = FAMILY.get((brand or "").lower())
-    preferred = os.path.join(ROOT, "recipes", REFERENCE.get(fam, ""), "recipe.py")
-    if fam in REFERENCE and os.path.exists(preferred):
-        # 固定参考是按别的版本录的就先在同族里找一份同版本的；同版本的那份更可能对得上入口（#319）。
-        if device_info and not version_match(device_info, recipe_meta(preferred)["build"], fam):
-            picked = same_version_family_recipe(allr, fam, preferred, device_info)
-            if picked:
-                return picked, True
-        return preferred, True
-    for r in allr:
-        if fam and os.path.basename(os.path.dirname(r)).startswith(fam + "-"):
-            return r, True
-    return None, False
-
-
-def build_ok(i, rb):
-    """录制版本 rb 和这台对不对得上：比 ro.build.display.id，小米再比 HyperOS 版本号。"""
-    return (not rb) or i["build"].startswith(rb) or (i.get("os") or "").startswith(rb)
 
 
 def input_blocked(serial, brand):
@@ -310,20 +297,10 @@ def locked(serial):
     return adb_link.keyguard_showing(sh(serial, adb_link.KEYGUARD_CMD))
 
 
-def wait_unlocked(serial, timeout=90):
-    """锁屏时点亮屏幕，等机主解锁（不代替解锁）。开始执行时手机已锁屏的报告约 15 份（错误日志 10-27）。"""
-    sh(serial, "input keyevent KEYCODE_WAKEUP")
-    if not locked(serial):
-        return True
-    print(f"  ! 手机锁屏了：请解锁手机并保持亮屏，解锁后自动继续（最多等 {timeout} 秒）", flush=True)
-    events.emit("locked")
-    t = time.time()
-    while time.time() - t < timeout:
-        time.sleep(1)
-        if not locked(serial):
-            time.sleep(0.8)
-            return True
-    return False
+def wait_unlocked(serial, timeout=wait.UNLOCK_TIMEOUT):
+    """锁屏时点亮屏幕，等机主解锁。文案、节奏与事件在 wait.wait_unlocked（#709）。"""
+    return wait.wait_unlocked(lambda: locked(serial), lambda: sh(serial, adb_link.WAKEUP),
+                              timeout, now=time.time, sleep=time.sleep)
 
 
 def latest_backup(serial, create=False):
@@ -514,9 +491,24 @@ def cmd_devices(rest):
     for ser, st in rows:
         if st != "device":
             print(f"{ser}\t{st}\t（unauthorized=手机上点「允许 USB 调试」；offline=重插或重开无线调试）"); continue
-        i = info(ser); r, ref = recipe_for(i["model"], i["brand"], i)
-        tag = (os.path.relpath(r, ROOT) + ("（同品牌参考）" if ref else "")) if r else "无（只能跑通用部分）"
+        i = info(ser); r, ref = recipe_for(i["model"], i["brand"], i, root=ROOT)
+        tag = (recipe_id(r) + ("（同品牌参考）" if ref else "")) if r else "无（只能跑通用部分）"
         print(f"{ser}\t{i['name'] or i['brand']+' '+i['model']}\t{i['model']}\t{i['build']}\t机型脚本：{tag}")
+    return 0
+
+
+def cmd_captures(rest):
+    """只读：报失败现场占了多少地方，由人手动清（失败现场不自动清理）。"""
+    root = rest[0] if rest else capture_root()
+    if not root:
+        return fail("没有捕获目录。图形客户端跑任务时会自动给；直接指定就写 captures <目录>"
+                    "（客户端的数据目录下有个 captures/）")
+    count, total = Captures(root).usage()
+    if not count:
+        print(f"没有失败现场：{root}")
+        return 0
+    print(f"{count} 份失败现场，共 {human_size(total)}：{root}\n"
+          "确认不再需要后可以整个删掉，程序不会自己清。")
     return 0
 
 
@@ -524,15 +516,30 @@ def cmd_ui_check(serial, rest):
     return py("fast.py", "-s", serial, "check")
 
 
+def local_counts(recipe_path):
+    """本机函数计数；脚本读不出时返回 None（语法错、编码坏、文件消失）。
+
+    `check` 与 `status-json` 以前只做正则，坏脚本不会让它们崩掉；计数走 `ast.parse`，语法错会抛
+    `SyntaxError`。一条坏脚本不能把整条诊断失败——`status-json` 崩了，GUI 与 `android/smoke.py`
+    都拿不到 JSON。降级只影响这一个数，别的诊断照常出。catalog 机型读同目录的 `.py` 例外，
+    与 `recipe_audit.audit()` 同一口径（`counts_for`）。
+    """
+    try:
+        return recipe_audit.counts_for(str(recipe_path))
+    except (OSError, ValueError, SyntaxError):
+        return None
+
+
 def cmd_check(serial, rest):
-    i = info(serial); r, ref = recipe_for(i["model"], i["brand"], i)
+    i = info(serial); r, ref = recipe_for(i["model"], i["brand"], i, root=ROOT)
     print(f"机型：{i['name'] if i['name'].upper().startswith(i['brand'].upper()) else i['brand']+' '+i['name']}（{i['model']}），系统 {i['build']}，Android {i['android']}")
     print(f"锁屏：{'是（请机主解锁）' if locked(serial) else '否'}")
     if input_blocked(serial, i["brand"]):
-        print("电脑点击：被系统拒绝。" + troubleshooting.XIAOMI_INPUT)
+        print(troubleshooting.CLICK + "：被系统拒绝。" + troubleshooting.XIAOMI_INPUT)
     if r and ref:
         rb = recipe_meta(r)["build"]
-        matched = version_match(i, rb, FAMILY.get((i["brand"] or "").lower()))
+        fam = FAMILY.get((i["brand"] or "").lower(), "")
+        matched = version_match(i, rb, fam)
         this = matched or i["build"] or i["os"]
         if not rb:
             ver = "录制版本 未标"
@@ -542,14 +549,27 @@ def cmd_check(serial, rest):
             # 「相同」只陈述版本对得上，不说这份脚本适配套过了（CONTEXT.md 的「参考脚本」）。
             same = "相同" if matched else "不同"
             ver = f"录制版本 {rb}，这台 {this}（{same}）"
-        print(f"机型脚本：本型号没有；同品牌参考 {os.path.relpath(r, ROOT)}，{ver}。"
+        # 换到同族更贴的那份时要说清楚：报告者据此判断要不要手动补入口再报障（#969）。
+        # 没有固定参考的品牌（三星、华为）走的是「取同品牌第一份」，没比过版本，不能这么说。
+        pinned = REFERENCE.get(fam)
+        note = "（同族同版本，非固定参考）" if pinned and recipe_id(r) != pinned else ""
+        print(f"机型脚本：本型号没有；同品牌参考 {recipe_id(r)}{note}，{ver}。"
               f"要用：recipe --ref（安全模式：只关脚本里点名的开关，找不到就跳过）")
     elif r:
         rb = recipe_meta(r)["build"]
-        ok = build_ok(i, rb)
-        print(f"机型脚本：{os.path.relpath(r, ROOT)}；录制版本 {rb or '未标'}，{'版本一致' if ok else '版本不同：用安全模式跑，部分步骤可能找不到入口'}")
+        # 没标录制版本就无从比对，不能说成「一致」：置空是「只录到底包」这类脚本的常态（#942）。
+        ver = f"录制版本 {rb}，{'版本一致' if build_ok(i, rb) else '版本不同：用安全模式跑，部分步骤可能找不到入口'}" if rb \
+            else "录制版本 未标，不比对版本"
+        print(f"机型脚本：{recipe_id(r)}；{ver}")
     else:
         print("机型脚本：没有。可跑：通知渠道 chan-scan/chan-off、广告包挂起；其余照 docs/清单 手动做，或用 tool/explore.py 探路")
+    # 这份脚本自带几个本机函数：数字由 recipe_audit 现算，明细用 `python3 tool/recipe_audit.py`（#1240）。
+    # 脚本坏到读不出计数时这一行不打印，别让一条坏脚本带走整条诊断（见 local_counts）。
+    local = local_counts(r) if r else None
+    if local:
+        hooks = f"、声明式钩子 {local['hook']}" if local["hook"] else ""
+        print(f"  本机策略：{local['strategy']} 个；本机函数 {local['total']} 个"
+              f"（引擎词汇 {local['vocabulary']}、真机知识 {local['knowledge']}{hooks}）")
     for p in ad_packages(i["brand"]):
         exists = "package:" in sh(serial, f"pm path {p}")
         if not exists and p in MSA_PKGS:     # msa 在国行 / 海外版是两个包名，只装一个，另一个不提
@@ -588,7 +608,7 @@ def cmd_backup(serial, rest):
 
 
 def cmd_recipe(serial, rest):
-    i = info(serial); r, ref = recipe_for(i["model"], i["brand"], i)
+    i = info(serial); r, ref = recipe_for(i["model"], i["brand"], i, root=ROOT)
     use_ref = "--ref" in rest
     rest = [x for x in rest if x != "--ref"]
     if not r or (ref and not use_ref):
@@ -597,10 +617,13 @@ def cmd_recipe(serial, rest):
     safe_mode = bool(ref or not build_ok(i, recipe_meta(r)["build"]))
     if safe_mode:
         print("⚠ 安全模式：这份机型脚本不是按这台的型号和系统版本录的。只关脚本里点名的开关，找不到入口的步骤跳过。")
-    stay_on = sh(serial, "settings get global stay_on_while_plugged_in")
+    # 手机版的亮屏由 App 自己的屏幕锁保证（#728）：写进去的 7 只能靠收尾改回，而收尾会被断线跳过（#731）。
+    # None = 这台宿主没读过、也没写过，finally 就不还原。
+    stay_on = None if ON_PHONE else sh(serial, "settings get global stay_on_while_plugged_in")
     message, rc = "", 0
     try:
-        sh(serial, "settings put global stay_on_while_plugged_in 7")
+        if not ON_PHONE:
+            sh(serial, "settings put global stay_on_while_plugged_in 7")
         if wait_unlocked(serial):
             rc = py("fast.py", "-s", serial, "run", r, *(["--ref"] if safe_mode else []), *rest)
         else:
@@ -608,19 +631,20 @@ def cmd_recipe(serial, rest):
     finally:
         # 恢复插电常亮先于报错：旧代码里 sys.exit 挂起的文案要等 finally 跑完才打印，
         # 恢复这一步自己失败时，stderr 上只有那一条（恢复的错顶掉了锁屏文案）。
-        sh(serial, f"settings put global stay_on_while_plugged_in {int(stay_on) if stay_on.isdigit() else 0}")
+        if stay_on is not None:
+            sh(serial, f"settings put global stay_on_while_plugged_in {int(stay_on) if stay_on.isdigit() else 0}")
     return fail(message) if message else rc
 
 
 def cmd_chan_scan(serial, rest):
-    d = latest_backup(serial)
-    result = subprocess.run(script_cmd("chan_fast.py", "-s", serial, "scan"),
+    result = subprocess.run(script_cmd("chan_fast.py", "-s", serial, "scan", *rest),
                             capture_output=True, text=True, encoding="utf-8", errors="replace")
     if result.returncode:
         print(result.stderr or result.stdout, file=sys.stderr)
         return result.returncode
     out = result.stdout
-    f = os.path.join(d, "channels.tsv")
+    # 候选清单与关掉的清单写同一处快照目录：`<型号>-gui` 是历次共用的，写进去会盖掉历史清单（#651）
+    f = os.path.join(Backups(BACKUPS).snapshot(info(serial)["model"]), "channels.tsv")
     Path(f).write_text(
         "# 包名\t渠道id\t渠道名\t应用名。人工核对：删掉服务类（热点共享、红包、防盗、直播提醒等）后再 chan-off\n" + out, encoding="utf-8")
     print(out); print(f"候选清单：{display_backup_path(f)}（共 {out.count(chr(10))} 条）")
@@ -657,7 +681,10 @@ def cmd_suspend(serial, rest):
             extra = ""
             if p in MSA_PKGS:
                 sh(serial, f"am force-stop {p}")
-                network = msa_net(serial, False, p)
+                original = chain3_state(serial)
+                if original:
+                    chain3_remember(device_key(serial), d, original)     # 落盘早于打开 chain3
+                network = msa_net(serial, False, p, chain3=original)
                 if network["ok"]:
                     extra = "，已禁止联网"
                 elif not network["supported"]:
@@ -678,18 +705,22 @@ def cmd_unsuspend(serial, rest):
     if not pk:
         f = os.path.join(latest_backup(serial), "suspended.txt")
         pk = sorted(set(open(f, encoding="utf-8").read().split())) if os.path.exists(f) else []
+    key = device_key(serial)
     failures = 0
     for p in pk:
         sh(serial, f"pm unsuspend --user 0 {p}")
+        still = suspended(serial, p)
         extra = ""
         if p in MSA_PKGS:
-            network = msa_net(serial, True, p)
+            path, data = chain3_record(key)
+            network = msa_net(serial, True, p, chain3=data["original"] if data else "")
             if network["supported"] and not network["ok"]:
                 failures += 1
                 extra = "；联网还原失败：" + network["reason"]
             elif not network["supported"]:
                 extra = "；本机无 msa 断网接口，未更改联网设置"
-        still = suspended(serial, p)
+            elif path and not still:
+                os.remove(path)          # 包还挂着或联网没还原成，记录留着下次重试
         failures += still
         print(p, ("解除挂起失败" if still else "已恢复挂起状态") + extra)
     return 1 if failures else 0
@@ -723,8 +754,16 @@ def cmd_quickapp(serial, rest):
         else:
             print("可挂起的快应用组件已关闭（保留项除外）；恢复：quickapp on")
             if who:
-                # 保留平台就等于留着 hap:// 入口，不能写成广告已拦下
-                print(f"hap:// 链接仍由 {handlers} 接管（保留项）：广告仍可能跳进快应用。")
+                # 保留平台就等于留着 hap:// 入口，不能写成广告已拦下。已挂起的组件也会出现在
+                # query-activities 里（suspend 不撤销 manifest 声明，#564），两种状态不能共用
+                # 「保留项」这个词：按组件所属包分点名。
+                reserved = [h for h in who if h.split("/", 1)[0] in QUICKAPP_KEEP]
+                suspended_handlers = [h for h in who if h.split("/", 1)[0] not in QUICKAPP_KEEP]
+                if reserved:
+                    print(f"hap:// 链接仍由 {'、'.join(reserved)} 接管（保留项）：广告仍可能跳进快应用。")
+                if suspended_handlers:
+                    print(f"hap:// 链接的应答方仍列出 {'、'.join(suspended_handlers)}"
+                          f"（已挂起，但系统仍声明它能接这类链接，不代表还能拉起）。")
         return 0
     if sub == "off":
         todo = [q["pkg"] for q in qs if not q["closed"] and q["method"] == "suspend" and not q["keep"]]
@@ -785,11 +824,22 @@ def cmd_quickapp(serial, rest):
 
 
 def cmd_finish(serial, rest):
-    f = os.path.join(latest_backup(serial), "stay_on.txt")
-    v = open(f, encoding="utf-8").read().strip() if os.path.exists(f) else "0"
-    sh(serial, f"settings put global stay_on_while_plugged_in {v or 0}")
+    # 原值取自带 stay_on.txt 的最近一份快照（#632）：一份都没有就不动这项设置，不能按 0 写回。
+    # 手机版没人写过这项设置，也就没有要改回的，连这一步的话都不说（#731）。
+    if not ON_PHONE:
+        f = Backups(BACKUPS).newest_with(info(serial)["model"], "stay_on.txt")
+        v = ""
+        if f:
+            with open(f, encoding="utf-8") as fh:
+                v = fh.read().strip()
+        if v.isdigit():
+            sh(serial, f"settings put global stay_on_while_plugged_in {v}")
+            print(f"插电常亮已改回 {v}")
+        elif f:
+            print("插电常亮未改动（快照里没有记下原值）")
+        else:
+            print("插电常亮未改动（没有找到改动前的快照）")
     sh(serial, "input keyevent HOME")
-    print(f"插电常亮已改回 {v or 0}")
     on = sh(serial, "settings get global development_settings_enabled") == "1"
     if on:
         msg = DEV_REMINDER.format(s=serial)
@@ -800,16 +850,33 @@ def cmd_finish(serial, rest):
 
 
 def cmd_status_json(serial, rest):
-    i = info(serial); r, ref = recipe_for(i["model"], i["brand"], i); steps, rb, ok = [], "", True
+    i = info(serial); r, ref = recipe_for(i["model"], i["brand"], i, root=ROOT); steps, rb, ok = [], "", True
     if r:
         meta = recipe_meta(r)
         steps, rb = meta["steps"], meta["build"]
         ok = (not ref) and build_ok(i, rb)
-    ads = [{"pkg": p, "suspended": suspended(serial, p)} for p in ad_packages(i["brand"]) if installed(serial, p)]
+    # 预勾与否在这里一次算好（已挂起的不预勾），两个客户端只消费，不再自己读 suspended（#973）。
+    ads = []
+    for p in ad_packages(i["brand"]):
+        if not installed(serial, p):
+            continue
+        sus = suspended(serial, p)
+        ads.append({"pkg": p, "suspended": sus, "default_on": (not sus) and p in DEFAULT_ON})
     backup = Backups(BACKUPS).latest(i["model"])
+    # 覆盖度（台账的 tier）、证据来源与验证日期由引擎从台账现读，客户端只透传（#1124）。台账里没有
+    # 这份脚本时 entry() 给「未记录 / 未知 / 空」，那是一个结论；台账文件本身读不出来是打包坏了，
+    # 照常报错。三样记的是将要跑的那份脚本：借同品牌参考脚本时就是被借那份的情况。日期之后脚本若
+    # 又改过，由 `tool/verify_ledger.py` 的「待复核」提示，不在这里体现。
+    ledger = verify_ledger.load(os.path.join(RECIPES, "verified.toml")) if r else {}
+    coverage, evidence, verified = verify_ledger.entry(
+        ledger, os.path.relpath(r, RECIPES).replace(os.sep, "/") if r else "")
     print(json.dumps({
         "info": i, "locked": locked(serial),
-        "recipe": os.path.relpath(r, ROOT) if r else None, "recipe_ref": ref, "recipe_build": rb, "recipe_ok": ok, "steps": steps,
+        "recipe": recipe_id(r) if r else None, "recipe_path": os.path.relpath(r, ROOT) if r else None,
+        "recipe_ref": ref, "recipe_build": rb, "recipe_ok": ok, "steps": steps,
+        "recipe_coverage": coverage, "recipe_evidence": evidence, "recipe_verified": verified,
+        # 这份脚本自带几个本机函数：数字与 `check` 那行同一个来源（#1240）。没有脚本或脚本坏了读不出时是 None。
+        "recipe_local": local_counts(r) if r else None,
         "ads": ads, "quickapps": quickapps(serial),
         "stay_on": sh(serial, "settings get global stay_on_while_plugged_in"),
         "dev": sh(serial, "settings get global development_settings_enabled") == "1",
@@ -847,17 +914,35 @@ COMMANDS = {
 }
 
 
+# adapt 里要序列号的子命令。gen 不碰手机，不用带 -s；文档三处（本文件帮助、AGENTS.md、docs/04）按这条写。
+ADAPT_SERIAL_SUBS = ("survey", "explore", "check")
+
+
 def dispatch(a):
     if not a or a[0] in ("-h", "--help"):
         print(__doc__); return 0
     if a[0] == "devices":
         return cmd_devices(a[1:])
+    if a[0] == "captures":
+        return cmd_captures(a[1:])
     if a[0] == "adapt":
         return py("adapt.py", *a[1:])
     # 以前 adb 在 import 期就解析，找不到时**任何**调用（含参数写错）都先报这一句；保留同样的先后。
     adb()
     if a[0] != "-s" or len(a) < 3:
         return fail("命令格式：run.py -s <序列号> <命令>。先跑 run.py devices 看序列号")
+    # 文档里写的是 `-s 序列号 adapt <子命令>`；adapt.py 自己收的是子命令在前。
+    if a[2] == "adapt":
+        sub = a[3] if len(a) > 3 else ""
+        if sub in ("-h", "--help"):
+            print(__doc__); return 0            # 求助不是误用：与顶层 -h 一样打印总入口帮助（ADR-0005）
+        if sub == "gen":
+            return fail("adapt gen 不碰手机，不用带 -s：run.py adapt gen 探路-<型号>.tsv")
+        if sub not in ADAPT_SERIAL_SUBS:
+            return fail(f"adapt 后面跟 {' / '.join(ADAPT_SERIAL_SUBS)}（gen 不用带 -s）。"
+                        "用法：run.py -s <序列号> adapt survey")
+        adb_shell(a[1], "getprop ro.product.brand")     # 设备不在时给出与其它 -s 命令同样的人话，不是子进程 traceback
+        return py("adapt.py", sub, "-s", a[1], *a[4:])
     handler = COMMANDS.get(a[2])
     if handler is None:
         print(__doc__); return 0

@@ -1,0 +1,1323 @@
+# 维护规则的注册表。规则正文留在各文档里，这里只做索引，不复述正文。
+# 每条在正文对应行的行尾挂 `<!-- rule:<id> -->` 锚点（ADR-0028），
+# `tests/test_rules_registry.py` 守五条不变式：source 指得到真实出处、enforced 的 check 解析得到真实守卫、
+# 锚点与条目双向一致、锚点落在 source 点名的那一小节里、code 规则点名的符号在 tool/ devtools/ gui/ recipe_lib/ 的模块层
+# 只定义一次（同名不同义进该文件的豁免表）。`AGENTS.md` 的产品契约不进这张表，由发版 checklist 对照。
+#
+# 字段（除 since 外必填）：
+#   id          `域.对象.断言`，域取 dev | doc | domain
+#   source      `<文档>#<小节标题>`
+#   check       与 status 配对：enforced 指到真实守卫（`test:<模块>::<用例>` / `ci:<job>` / `code:<路径>:<名字>`）；
+#               code 指到写死这条规则的代码（`code:<路径>:<名字>`）；manual / advisory / dead 写 none
+#   status      enforced 有能返红的守卫 | manual 有判据但只能人看 | advisory 偏好、无判据
+#               dead 指不到东西或被取代、待删 | code 在实现里写死，改坏要改代码本身
+#   why         这条规则为什么存在：事故，或删掉它会坏的具体场景
+#   expires_if  什么情况下可以删
+#   since       引入该规则的提交（可选）
+
+[[rule]]
+id = "doc.rules.registry-indexes-prose"
+source = "CLAUDE.md#开发"
+check = "test:test_rules_registry::RulesRegistryTests.test_anchors_and_registry_agree"
+status = "enforced"
+why = "新增规则不入注册表就没人能判断它有没有守卫、该不该留；前四条不变式让「正文有锚点、注册表有登记」互相拽住（沿用 #840、#842、#845）。只挂锚点不登记、登记了不挂锚点、或出处指到别的小节都会红；两条都不做的那种新条目由 `tests/test_rules_guards.py` 的逐文档锚点上限挡住（#1010，超线即红），把已有无锚点项改写成规则仍看不见。"
+expires_if = "规则正文与注册表合并成一份、不再需要双向对照时，连同前四条不变式一起删。"
+since = "7f54928"
+
+[[rule]]
+id = "dev.tests.regression-command"
+source = "CLAUDE.md#开发"
+check = "test:test_rules_guards::CiGuards.test_dev_tests_regression_command"
+status = "enforced"
+why = "回归命令与解释器写过三种说法，agent 各自猜，报一串 ModuleNotFoundError 或跑出不同结果；CI 的 unittest job 跑的是同一条 discover，只是外面包了一层 coverage 收集（见 dev.coverage.two-platform-merge）。守卫比 CLAUDE.md 的锚点行与 CI job 里的 `-m unittest discover -s tests`，改一边就红（#1001）。"
+expires_if = "本地入口收成一条脚本、CI 不再直接跑 unittest discover 时删。"
+
+[[rule]]
+id = "dev.tests.cases-live-under-tests"
+source = "CLAUDE.md#开发"
+check = "test:test_test_collection::CollectionTests.test_no_test_functions_outside_the_tests_folder"
+status = "enforced"
+why = "`recipes/` 下两份社区配方的 `test_recipe.py` 定义了 21 个用例，`discover -s tests` 收不到，`.coveragerc` 的 source 与 ruff 的范围也不含 `recipes/`，收集、覆盖率、静态检查三道关都没看见，白跑了 16 天；`tests/test_recipe_preamble_migration.py` 当时是按文件名绕过去，而不是报出来（#972）。"
+expires_if = "收集起点不再是 `-s tests`、或 CI 改成全仓发现用例时删。"
+
+[[rule]]
+id = "dev.tests.anchor-registry"
+source = "CLAUDE.md#开发"
+check = "test:test_test_collection::AnchorTests.test_the_real_tree_has_no_violation"
+status = "enforced"
+why = "三周里每来一张票就新建一个测试文件，`tests/` 长到 197 个，`fast` 被 62 个文件引用却没有一处能回答「这门面的行为契约是什么」，新票也没有落点于是继续新建（沿用 #1139）。守卫要求每个测试文件必须是已声明的锚点、或点名了某份机型脚本——两者之外即红，报红文案给出相近的锚点；锚点清单与 docs/agents/test-anchors.md 的表逐项对拍。锚点上的断言数上限只做可见性：超限与上调上限都不返红，那一半没有守卫，纪律见该文档的「体量预算」。"
+expires_if = "测试文件收成一个「行为 → 用例」的目录结构、新文件的位置由架构自动决定时删；`tests/` 不再是唯一收集起点时也删。"
+
+[[rule]]
+id = "dev.tests.interpreter-version"
+source = "CLAUDE.md#开发"
+check = "test:test_rules_guards::CiGuards.test_dev_tests_interpreter_version"
+status = "enforced"
+why = "3.13 起编译器剥掉文档字符串的公共缩进，异常 repr 与 argparse 帮助随之逐字不同；两版解释器混跑会让逐字节对拍本地绿、CI 红。守卫比 `.python-version` 与跑 unittest 的 ubuntu job 的 `python-version`，同一版才绿（#1001）。"
+expires_if = "对拍不再比较逐字输出、或只剩一版解释器时删。"
+
+[[rule]]
+id = "dev.workspace.worktree-only"
+source = "CLAUDE.md#开发"
+check = "none"
+status = "manual"
+why = "主副本的当前分支随时被别的会话切走，`git checkout --` / `reset` / `stash` 在那里做会丢掉别人的未提交改动；并行会话互踩是出过事故的，所以不降成 advisory。判据明确（agent 有没有在主副本上切分支或丢改动），守不住是因为没有任何守卫读得到 agent 的工作目录。"
+expires_if = "每个会话都有自己的克隆或容器、主副本不再共享时删。"
+
+[[rule]]
+id = "dev.git.rebase-before-push"
+source = "CLAUDE.md#开发"
+check = "none"
+status = "manual"
+why = "并行会话会在开工到推送之间推进 main，基于旧 SHA 推送让 PR 直接 CONFLICTING，而冲突的 PR 不触发 CI——看着像语法问题，其实一次 fetch 就没了。判据明确（PR 的 merge-base 是不是 `origin/main` 尖端），守不住是因为维护者没有 admin、开不了 required 分支保护。"
+expires_if = "开了「Require branches to be up to date before merging」就改回 `enforced`；平台保证 PR 冲突时仍跑 CI，或改由机器人自动 rebase 时删。"
+
+[[rule]]
+id = "dev.git.dco-signoff"
+source = "CLAUDE.md#开发"
+check = "ci:dco"
+status = "enforced"
+why = "DCO 此前只在本机 commit-msg 钩子里执行：未装钩子的那条线签署率 1%、外部贡献者 0%，同一条写下来的规则约束力取决于谁在哪台机器提交（#848）。job 在 PR 上跑，缺 signoff 或签署邮箱与作者不符就红，并点名 sha 与主题。"
+expires_if = "分支保护改用别的守卫接管 DCO，或仓库不再要求 DCO、改由平台自动签署时删。"
+since = "42e5a40"
+
+[[rule]]
+id = "dev.git.conventional-commits"
+source = "CLAUDE.md#开发"
+check = "ci:conventional"
+status = "enforced"
+why = "Conventional Commits 此前只在本机 commit-msg 钩子里执行：装着钩子的那条线合规率 97%，另一条 72%，同一条写下来的规则约束力取决于谁在哪台机器提交（#849）。job 在 PR 上跑，主题没有前缀、type 不在清单里或 scope 不合规就红，并点名 sha 与主题。"
+expires_if = "分支保护改用别的守卫接管主题校验，或仓库不再要求 Conventional Commits 时删。"
+since = "4d90593"
+
+[[rule]]
+id = "dev.ci.two-interpreters"
+source = "CLAUDE.md#开发"
+check = "test:test_rules_guards::CiGuards.test_dev_ci_two_interpreters"
+status = "enforced"
+why = "Windows 侧 skip 掉 POSIX-only 的一批（含 CLI 逐字节对拍），两版解释器各跑一次才盖得住 expanduser 与编码差异。守卫按 job 块解析 test.yml，要同时读到 ubuntu × `.python-version` 与 windows × 3.12 的回归 job，删掉一个或换成同一版就红（#1001）。"
+expires_if = "只剩一个要支持的平台，或 Windows job 不再跑同一套用例时删。"
+
+[[rule]]
+id = "dev.ruff.pinned-and-scoped"
+source = "CLAUDE.md#开发"
+check = "test:test_doc_consistency::LintCommandTests.test_ruff_targets_match_everywhere"
+status = "enforced"
+why = "CLAUDE.md 曾只写「同一份 CI 里跑 ruff」，本地没有可执行命令，agent 各自猜版本；现在版本钉 0.17.3、目标清单在 CLAUDE.md、release.md、CONTRIBUTING.md 与 CI 逐字一致（沿用 b17d420、#624；CONTRIBUTING.md 由 #851 补入），ruff 平台无关，只在 Linux job 跑一次（#856）。守卫比的是目标清单，版本号多处一致仍靠人。`recipes/` 从 #1247 起也在清单里：脚本除 `p` / `rt` 外的裸名字都走顶部 import，未定义名看得见；剩下的 61 条 F401 是注入面按名字取用的假阳性，按文件整类关在 `pyproject.toml` 的 per-file-ignores 里，不在脚本里撒 noqa。"
+expires_if = "CI 与本地共用一个命令来源、目标清单不再需要多处对照时，连同 LintCommandTests 一起删。"
+since = "b17d420"
+
+[[rule]]
+id = "dev.ruff.bugbear-rules"
+source = "CLAUDE.md#开发"
+check = "test:test_doc_consistency::ConfigRuleTests.test_dev_ruff_bugbear_rules"
+status = "enforced"
+why = "只查 F/E9 时，闭包捕获循环变量（B023）与 zip 静默截断（B905）只能靠人读，状态机里会表现为「重试沿用上一轮坐标」这类错误。规则集收进 pyproject.toml 后命令里不再有 --select，加规则只改配置一处；静态检查拆成独立 lint job，红了不与用例失败混在一起（#993、#994）。`lint` job 绿只说明命令跑过了，把 `select` 里的 `B` 删掉它照样绿，所以守卫直接读 pyproject 的 `select`（#1300）。"
+expires_if = "静态检查不再跑 ruff，或规则集重新回到命令行参数里时删。"
+
+[[rule]]
+id = "dev.types.narrow-scope-in-config"
+source = "CLAUDE.md#开发"
+check = "test:test_doc_consistency::ConfigRuleTests.test_dev_types_narrow_scope_in_config"
+status = "enforced"
+why = "类型错误此前只能靠人读：`None` 上取属性、传错参数类型都要等真机走到那条分支才炸，审查 agent 每轮在用 token 替代机器本该做的事。扫描范围与宽松档参数收进 pyproject.toml，命令不带参数，没有第二份口径；类型检查拆成独立 types job，红了不与用例失败混在一起（沿用 #993、#996）。`recipes/` 从 #1247 起也查：机型目录出一份活脚本（`.toml` 页面树，走 catalog 校验器）加同目录例外 `.py`，例外函数是普通模块、名字全走顶部 import；`.py` 同名，一次扫会撞模块名，所以由 `devtools/typecheck_recipes.py` 逐份喂给同一个宽松档（`python -m mypy`，`MYPYPATH=tool`），范围与参数仍只来自 pyproject。不做全量注解：这个仓库的 bug 主要是「静默成功 / 静默跳过」，全量注解的收益不确定，代价是撞上它赖以灵活的假对象与注入作用域。`types` job 绿同样只说明 mypy 跑过了，守卫读 `[tool.mypy]` 的 `files`、`python_version`、宽松档两项，并与 `.python-version` 对拍（#1300）。"
+expires_if = "类型检查不再跑 mypy，或扫描范围重新回到命令行参数里时删。"
+
+[[rule]]
+id = "dev.types.strict-on-pure-modules"
+source = "CLAUDE.md#开发"
+check = "test:test_doc_consistency::ConfigRuleTests.test_dev_types_strict_on_pure_modules"
+status = "enforced"
+why = "宽松档只查函数体内的表达式：一个没写返回类型的函数被调用方按返回值用时不会红，把 `str | None` 传给只收 `str` 的正则 `search()` 也要等真机走到那条分支。这十个模块不碰设备、不碰手机界面、不依赖假对象，注解补完能让调用方一起被查；其余引擎目录带假对象，全仓开严格档会撞上它们赖以灵活的形状（沿用 #997）。mypy 在 overrides 里把 `strict = true` 当全局设置，所以名单里是逐项 flag；整块删掉这些 override 时 mypy 仍绿（宽松档不要求注解），所以守卫读 `[[tool.mypy.overrides]]` 的 `module` 与 CLAUDE.md 那行的名单对拍，集合相等、正文的中文数字也一起核（#1300）。"
+expires_if = "这几类模块开始依赖假对象或注入作用域、严格档保持不住绿时删；或全仓改成严格档时并进 dev.types.narrow-scope-in-config。"
+
+[[rule]]
+id = "doc.types.annotations-preferred-not-required"
+source = "CODING_STANDARDS.md#纯逻辑模块优先带注解"
+check = "none"
+status = "advisory"
+why = "注解的收益取决于调用面：纯逻辑模块补完能一路追到调用方，带假对象的模块补注解只是在给假对象写类型。写成偏好而不是强制，是为了不把「这里没注解」变成返工理由（#997）。"
+expires_if = "注解覆盖率被定成强制项时删，或严格档收进全仓后并入 dev.types.strict-on-pure-modules。"
+
+[[rule]]
+id = "dev.stdio.single-exit"
+source = "CLAUDE.md#开发"
+check = "test:test_rules_guards::StdioGuards.test_stdio_utf8_single_exit"
+status = "enforced"
+why = "同一段四行重配置在 16 个文件里各抄一份、另有一份写成 commits 的助手，改一处漏十几处的风险是实打实的：新入口忘了转，Windows 上打印中文与 ✓ / ✗ 就崩。抽成唯一出口后，这段写法重新长回来没有任何别的东西会红，所以加了扫源码的守卫（#995）。正文不能照抄那行写法——守卫扫全仓文本，会把文档一起抓。"
+expires_if = "标准流重配置不再需要（打包环境默认就是 UTF-8 模式），或该助手被并入别的基础模块时删。"
+
+[[rule]]
+id = "dev.gh.single-session"
+source = "docs/adr/0036-tool-gh-session.md#Decision"
+check = "test:test_rules_guards::GhGuards.test_gh_process_spawned_in_one_place"
+status = "enforced"
+why = "五个维护脚本各起一份 `gh` 进程、各判各的 JSON、各报各的错：`claim` 与 `stale` 的执行器与包装逐字相同，`triage_audit` 自己 `subprocess.run`，`release_assets` 解析 JSON 却抛裸 `RuntimeError`。收进 `devtools/gh.py` 之后，新写第六个脚本时照抄一份默认执行器没有任何别的东西会红，所以加了扫 `devtools/` 源码的守卫（#1219）。`claim` 已 import `stale` 的 `STALE_LABEL`，共享模块必须住在两者之外——这正是当初包装不得不复制两份的原因（ADR-0036）。"
+expires_if = "工具脚本层不再有跨脚本共用的外部命令约束（比如只剩一个脚本调 gh）时删。"
+
+[[rule]]
+id = "dev.coverage.two-platform-merge"
+source = "CLAUDE.md#开发"
+check = "test:test_doc_consistency::ConfigRuleTests.test_dev_coverage_two_platform_merge"
+status = "enforced"
+why = "覆盖率与 ruff 相反，结论依平台而变：`gui/app.py` 的 Windows 剪贴板分支在 Linux 上永远 0 覆盖，Windows job 又 skip 掉 POSIX-only 用例，任何单平台数字都低估。`coverage` job 只保证两份数据合得上（日志里的 `Combined 2 files`）与报告产出，不保证数字本身，也不设阈值——omit 清单与阈值都是判断题，硬编码进 CI 会长期误伤 Windows-only 分支（#858）。所以判据落在 `.coveragerc` 本身：`branch`、`source`、`relative_files` 与 `omit` 每一项的存在性各一条断言，改坏一处即红，不靠 job 绿（#1300）。"
+expires_if = "Phase 2 上了 diff coverage 或门禁、这条要换成带判据的守卫时重写；只剩一个平台的 CI 时删。"
+
+[[rule]]
+id = "dev.tests.frontend-harness"
+source = "CLAUDE.md#开发"
+check = "test:test_web_client::WebClientJsTests.test_page_behaviour_cases_pass"
+status = "enforced"
+why = "前端只有这一层覆盖：缺 node、用例数为 0、漏写 window.close() 都判红而不是静默跳过（ADR-0017），页面加载的是真实的 index.html 而不是另写一份样本。"
+expires_if = "前端换成 unittest 里能直接跑的框架时删。"
+
+[[rule]]
+id = "doc.changelog.one-line-entry"
+source = "CLAUDE.md#开发"
+check = "test:test_rules_guards::DocGuards.test_doc_changelog_one_line_entry"
+status = "enforced"
+why = "条目膨胀成段落会把用户看的更新说明塞回 CHANGELOG，而 Release Note 才是唯一权威（#448）；测试数写进 CHANGELOG 后 rebase 一次就失效。编号可以是上游票号 / PR 号，也可以是本仓 ADR 号（本仓自有工作项以 ADR 立项，ADR-0046 起）。"
+expires_if = "CHANGELOG 改由 PR 标题自动生成时删。"
+
+[[rule]]
+id = "doc.standards.judgement-only"
+source = "CLAUDE.md#开发"
+check = "none"
+status = "manual"
+why = "机械规则写进审查标准会让评审反复报 CI 已经管的事，真正的判断项被稀释；这条同时是 CODING_STANDARDS.md 的收录边界。"
+expires_if = "两份文档合并、审查标准直接由注册表渲染时删。"
+
+[[rule]]
+id = "doc.community.local-knowledge-only"
+source = "CLAUDE.md#开发"
+check = "none"
+status = "manual"
+why = "逐票处置（哪张票什么时候改了什么、关没关、归谁复测）会与 issue 上的现状漂移；票号只作出处，文档只留 GitHub 上看不到的判据与真机缺口。什么算处置流水是语义判断，词表匹配只会逼人改措辞，故无守卫。"
+expires_if = "社区判据改为 issue 模板里的结构化字段时删。"
+
+[[rule]]
+id = "dev.commands.single-dispatch"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/run.py:dispatch"
+status = "code"
+why = "退出码语义分散会让客户端分不清「没执行」与「失败」（ADR-0005）；#708 之后 adapt 的三条子命令也靠返回码，把 sys.exit 加回 helper 就把它埋进调用栈。"
+expires_if = "命令入口改成注册表驱动的插件、退出码统一在平台层给出时删。"
+
+[[rule]]
+id = "dev.recipes.pick-single-owner"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/recipe_pick.py:recipe_for"
+status = "code"
+why = "「这台机跑哪份脚本」是全仓最热的一段判断（#319 / #942 / #969 / #1263 / #1264 都在改它），曾与 adb、备份、挂起、快应用共处 1119 行的 run.py：想复用它只能从命令层切，测试注入假树只能 patch 模块全局，读代码的人分不清「选脚本」与「执行命令」。"
+expires_if = "选脚本下沉进 catalog 运行时、由数据声明目标机型、不再按目录与版本挑时删。"
+
+[[rule]]
+id = "dev.row.single-definition"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/row.py:line"
+status = "code"
+why = "「哪一行是开关、哪一个才是它的本体」曾散在 off()、fast.switches()、chan_fast 与机型脚本各一份，灰开关与双列布局被点错（#480、#486、#530）；按名字筛候选行的前置过滤也曾在 _recognise_inline 与 _enter_app_page 各写一份（#1120）；icon_hit 的本地副本已有 tests/test_entries.py 的 IconHitTests 守着，其余只认这一份。"
+expires_if = "读屏直接返回结构化的控件归属、不再从 bounds 推行的结构时删。"
+
+[[rule]]
+id = "dev.geometry.single-owner"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_rules_guards::GeometryGuards.test_ratios_live_only_in_the_geometry_module"
+status = "enforced"
+why = "屏幕带、图标命中、底部标签、确认按钮与可拨带的判定比例曾散在认行、基座、拨动、弹窗、导航与渠道引擎六处，顶部带 0.22H 有五份副本（`row.TOP_BAND` 一份、`chan_fast` 四处字面量）：屏幕带比例要变时满仓找不到同一个数，漏掉一处就是认页与认行各用各的阈值，表现成「标题算不算页眉」两处结论不一致（#1431）。"
+expires_if = "读屏直接返回语义化的控件归属（页眉 / 图标 / 底部标签由系统标注、不再从屏宽高比例推）时删。"
+
+[[rule]]
+id = "dev.entries.source-and-family"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_entries::SourceTest.test_every_entry_has_a_source"
+status = "enforced"
+why = "入口没有出处就指向不存在的页面，还会给出用不了的「可提速提示」；品牌家族建第二份表会让广告包、参考脚本与版本比较各算各的。"
+expires_if = "入口改由运行时探测、不再维护静态表时删。"
+
+[[rule]]
+id = "dev.polarity.word-lists"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/polarity.py:NEG_PREFIX"
+status = "code"
+why = "否定词与广告 / 追踪词决定开关该开还是该关（ADR-0008）；`tool/fast.py` 只是 re-export，第二份词表会让引擎与词库给出相反方向。"
+expires_if = "方向改由脚本逐条显式声明、不再按文字推断时删。"
+
+[[rule]]
+id = "doc.vocab.generated-from-recipes"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_vocab::RealRecipesTest.test_doc_is_in_sync"
+status = "enforced"
+why = "词库与同页保留项从机型脚本现算，手写第二份会在脚本改动后漂移；方向取自 polarity 而不是调用名，读不出来的脚本单列而不是丢弃（#681）。"
+expires_if = "词库不再作为清单交付、或脚本不再用 p.off() / close_named() 表达时删。"
+
+[[rule]]
+id = "dev.navigation.raise-vs-false"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "none"
+status = "manual"
+why = "`setting` 失败只返回 False，没有兜底的段会空跑却按成功记（#776）；选错导航方法会点错地方。"
+expires_if = "导航方法统一成一种失败语义（全部抛异常或全部返回 False）时删。"
+
+[[rule]]
+id = "dev.adapt.serial-subcommands"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_doc_consistency::AdaptCommandDocTests.test_frozen_word_list_matches_the_dispatcher"
+status = "enforced"
+why = "`-s 序列号 adapt gen` 与未知子命令曾静默打印帮助并按成功退出，用户以为跑完了（#708）。"
+expires_if = "子命令分派改由全局 `--serial` 承担时删。"
+
+[[rule]]
+id = "doc.tutorial.brand-taps-single-source"
+source = "CLAUDE.md#开发"
+check = "test:test_doc_consistency::BrandTapsDocTests.test_brand_tap_tables_match_single_source"
+status = "enforced"
+why = "四行「连点 7 下」的表出现在三份文档里，改一处漏两处会让用户按旧步骤打不开开发者模式。"
+expires_if = "三份文档合并、或表由渲染时注入而不是标记区时删。"
+
+[[rule]]
+id = "doc.site.shared-stylesheet"
+source = "CLAUDE.md#开发"
+check = "test:test_doc_consistency::SiteCssTests.test_both_pages_carry_the_shared_block"
+status = "enforced"
+why = "两页各写一份调色板会让外观与深色档分叉；页面必须单文件自包含（ADR-0025），所以用标记区渲染而不是外链。"
+expires_if = "官网改由构建产物生成、可以引外链时删。"
+
+[[rule]]
+id = "dev.switches.plan-and-readback"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/phone/toggler.py:plan_switches"
+status = "code"
+why = "目标选择、屏带过滤与 checked / kept / disabled 分散会让灰开关被当成没拨动（ADR-0008、ADR-0021）；off() 只做点击 → 回读 → 重试 → 报告，两个纯函数给出补点落点与回读结论。"
+expires_if = "拨动计划与回读合并成一个对象、调用方不再各自拼判定时删。"
+
+[[rule]]
+id = "dev.switches.missing-target-evidence"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/recipe_runtime.py:Runtime"
+status = "code"
+why = "点名开关没出现时只报一句「未识别全部目标开关，未操作」，9 份 HyperOS 3.0 上报分不清是改名、页面空着还是根本没进页面（#903）；守卫原本在 14 处脚本里各写一份，补证据要改 14 遍，漏一处输出又分叉。同一个前导里的 `page()` 是同一类失败的另一种问法（到了但页面不对，包名 / Activity / 标题），OPPO 与一加两份复制品同样只报一句话（#939）。"
+expires_if = "开关名单断言并入引擎、机型脚本不再各自核对页面上有哪些标题时删。"
+
+
+[[rule]]
+id = "dev.launch.foreground-ownership"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_phone_launcher::LaunchForegroundTests.test_one_frame_in_another_app_is_not_leaving"
+status = "enforced"
+why = "空焦点曾被判成「离开了目标 App」，启动段直接停段（#581、#193）；只有确认落在目标 App 时才读页面文字、关弹窗（ADR-0022）。"
+expires_if = "启动归属改由系统事件而不是逐帧焦点判定时删。"
+
+[[rule]]
+id = "dev.wait.single-loop"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/wait.py:until"
+status = "code"
+why = "settle / setting / ChannelPage.refresh / off / confirm 五个消费点各写一份轮询，会各自长出不同的超时与站稳判定。全仓 AST 禁令会误报 14 处，所以没有行为守卫；`code:` 只钉住 `until()` 是唯一的轮询入口，另起一份循环仍抓不到。"
+expires_if = "等待能力移进读屏库、调用方不再自己轮询时删。"
+
+[[rule]]
+id = "dev.channels.page-entry"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/chan_fast.py:ChannelPage"
+status = "code"
+why = "直达 / 转应用通知页 / 内联行 / 同名放弃四类曾散在脚本里判断，同名渠道被点错（ADR-0007）；四个一行前向壳不该长逻辑。"
+expires_if = "渠道页改由结构化接口而不是读屏文字定位时删。"
+
+[[rule]]
+id = "dev.events.vocabulary"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_events::EmitTests.test_the_vocabulary_is_still_the_same_six"
+status = "enforced"
+why = "客户端按中文文案判状态会随措辞改动而失败（ADR-0004）；六个 kind 是引擎与客户端之间唯一的契约面。"
+expires_if = "引擎与客户端改走同一进程内的对象、不再有事件行时删。"
+
+[[rule]]
+id = "dev.host.wording"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/host.py:ON_PHONE"
+status = "code"
+why = "同一句诊断在电脑上要说「点一下手机」、在手机版要说「点一下屏幕」（#747、ADR-0019 增补段）；按宿主分叉的只该是措辞，别把判定也分叉。"
+expires_if = "手机版与桌面版合并成一个宿主时删。"
+
+[[rule]]
+id = "dev.channels.classification"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/channel_policy.py:classify"
+status = "code"
+why = "营销 / 服务 / 受保护七组判定散开会让扫描与拨动给出相反结论（ADR-0006）；前台服务的证据字段 Android 14 起改名，两个都要认（#459）。"
+expires_if = "渠道判定改成服务端规则、或机型脚本各自声明时删。"
+
+[[rule]]
+id = "dev.channels.outcome-enum"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_rules_guards::ChannelOutcomeGuards.test_enum_members_match_rules_keys"
+status = "enforced"
+why = "15 个结局原是裸字符串，拼错一个只在跑到那一支时炸，并静默产出一个谁都解释不了的空结局（#1433）；`RULES` 仍是唯一一张「怎么记账」的表，成员与键必须一一对应，加一个没登记的结局要在本机就红，而不是等真机走到那一支。"
+expires_if = "结局不再以字符串参与记账（枚举与 RULES 合并成一份声明、或改成结构化对象）时删。"
+
+[[rule]]
+id = "dev.channels.decisions-are-pure"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_rules_guards::ChannelDecideGuards.test_the_decision_modules_call_no_action_primitive"
+status = "enforced"
+why = "认页、到达、拨动与批处理的判断原先与点击、adb 往返、打印长在同一个循环里，判断类 bug（#486、#531、#555、#604、#378、#1120）只能上真机复现；判断抽成屏幕快照上的纯函数后，只要有人在决策模块里读一次屏或点一下，它就不再可离线测，而这类越界不会自己报错（#1434–#1437、ADR-0044）。同一类的 `ChannelDecideGuards.test_the_decision_modules_import_no_engine_or_base` 守 import 面，这条守动作原语调用。"
+expires_if = "渠道引擎改由结构化接口而不是读屏文字定位、决策与动作不再共享同一个进程时删。"
+
+[[rule]]
+id = "dev.navigation.bottom-tab"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/phone/navigator.py:Navigator"
+status = "code"
+why = "底部标签要在屏底带内按三层匹配找，退化成全屏文字匹配会点到同名列表项（ADR-0012）；它不重试不确认，需要文字确认的导航仍用 go()。"
+expires_if = "界面提供结构化的底部导航节点、不再靠文字匹配时删。"
+
+[[rule]]
+id = "dev.ui.result-line-routing"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_rules_guards::EngineGuards.test_ui_result_line_routing"
+status = "enforced"
+why = "机器行进 results[].tail 会被当成结果摘要显示给用户；摘要口径由 tests/summary_cases.json 钉住，_log() 的取舍与 tail 的边界没有守卫。守卫（沿用 #1002）拿同一份样例带机器行喂 tool/summary.py 的 summarize()——两个宿主调的就是这一份（#1189）——摘要里出现 `#aac:` 就红；网页版只剩「按后端字段渲染」的断言，不再有自己的摘要实现。上游 `_log()` 漏不漏它看不见，只证明摘要函数自己剥得掉。"
+expires_if = "摘要不再解析 tail 末行（引擎直接给结构化结局）时删。"
+
+[[rule]]
+id = "dev.ui.not-run-rows"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_plan::PlanTasksTests.test_channels_are_told_apart_unchecked_from_none_found"
+status = "enforced"
+why = "没勾的项曾从结果里整行消失，用户以为跑漏了（#577、ADR-0023）；三档原因取自 Api 的检测与扫描结果，不从 plan 的空字段反推。"
+expires_if = "结果页改由 plan 直接带 skip_reason 渲染时删。"
+
+[[rule]]
+id = "dev.ui.retry-plan"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_result_retry::RetryableTests.test_only_step_the_device_failed_at_is_retryable"
+status = "enforced"
+why = "把「没执行」与「用户停止」的步骤也算进重试，会让它们变成失败并重复拨开关；广告开关步整段重跑则会重存快照、重拨已关的项（#638、ADR-0026）。"
+expires_if = "客户端不再提供重试、或引擎自己按段续跑时删。"
+
+[[rule]]
+id = "dev.android.screen-state"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_rules_guards::AndroidGuards.test_screen_is_only_written_by_show"
+status = "enforced"
+why = "页面流程只有一个 Screen 状态，切换都经过 AppModel 的方法（ADR-0018）；判断逻辑放 view.py 才好用 Python 测，写进 Kotlin 就只能靠手点。另一半「判断逻辑该放 view.py」评的是代码该放哪，静态扫描给不出结论，仍是 manual。"
+expires_if = "手机版换成非 Compose 的界面栈时删。"
+
+[[rule]]
+id = "dev.android.replacement-layer"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_rules_guards::EngineGuards.test_android_replacement_layer"
+status = "enforced"
+why = "adb.py 按 adb 语义回答、bridge.py 是 shell 门面、inproc.py 在本进程跑脚本、u2.py 顶掉 uiautomator2（ADR-0019）；替换层与桌面依赖不一致时，引擎到手机上才第一次跑起来就红。守卫（#1002）查四个文件在不在、模块层公开名字少没少；正文第二句「新增读屏能力要先加进 u2.py 与 tool/reader.py 两边」它看不见，名字在而语义不对、或 APK 根本起不来也看不见（本仓库没有 JDK / Android SDK）。"
+expires_if = "手机版不再靠替换层跑引擎（例如改走真实 adb）时删。"
+
+[[rule]]
+id = "dev.android.smoke-entry"
+source = "CLAUDE.md#开发"
+check = "test:test_android_smoke::SmokeWorkflowTests.test_entry_point_and_ci_artifact_are_wired"
+status = "enforced"
+why = "维护者本机没有 Android 构建环境（无 JDK / Gradle / SDK 组件），每个改动只能等别人在真机上试；这一条命令把「这个提交的 APK 装得上、起得来、主流程点得通、手机还原得回去」变成一次可复现的运行（#1071、#1072、#1073）。守卫钉住两头：脚本能当命令跑（`main` 与可注入执行器的 `smoke`），`android.yml` 用脚本要下载的那个名字（`debug-apk`）留下 APK——名字一改，脚本会静默下载不到、报成安装失败。默认档走完整主流程，`--fast` 保留只跑执行段的那条路：界面文案改了会让认文字失效，兜底不能跟着一起没。"
+expires_if = "CI 不再留产物、或真机冒烟改由手机版自带的自检承担时删。"
+
+[[rule]]
+id = "dev.tests.fixtures-single-assembly"
+source = "CLAUDE.md#开发"
+check = "test:test_rules_guards::FixtureGuards.test_phone_is_assembled_only_in_fixtures"
+status = "enforced"
+why = "`Phone` 的装配散到各用例里，夹具与真实装配会各自漂移，靠它对拍出来的「一致」也就不证明任何事。守卫（#1021）把直接构造 `Phone` / `FakePhone` 与定义本地 `Phone` 类的文件集合冻在清单上；一条 check 只挂得住前者，后者是同一个类里的 `FixtureGuards.test_no_new_local_phone_classes`。两条都认类名：`getattr(fast, \"Phone\")` 与 `fast.Phone.__new__(…)` 这种写法看不见，清单内文件多造几个点也不拦。"
+expires_if = "Phone 改由工厂函数或依赖注入统一构造时删。"
+
+[[rule]]
+id = "dev.tests.no-real-wait"
+source = "CLAUDE.md#开发"
+check = "test:test_recipe_loader::RecipeLoaderGuardTests.test_no_file_under_tests_loads_a_recipe_on_its_own"
+status = "enforced"
+why = "无设备用例真等 adb 超时会把回归从秒级拖到分钟级，自己 exec 一份脚本会真 sleep；装载与假钟由 test_recipe_loader 守着，scan 分支不许读真型号那一半没有守卫。"
+expires_if = "读屏与等待全部走可注入的时钟、不再有真实超时路径时删。"
+
+[[rule]]
+id = "dev.reader.unified-adapter"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/reader.py:Reader"
+status = "code"
+why = "读屏能力只在 `Reader` 上一处声明，新增一种能力两处（桌面 u2 与手机替换层）才同时可用；门面经设备动词对外，不再转发 adapter 本身（ADR-0045）。"
+expires_if = "读屏库直接作为引擎依赖、不再需要适配层时删。"
+
+[[rule]]
+id = "dev.android.runtime-symbols"
+source = "CLAUDE.md#开发"
+check = "test:test_runtime_symbols::RuntimeSymbolTests.test_every_referenced_name_exists_in_the_desktop_dependency"
+status = "enforced"
+why = "手机上「有」的异常名由 u2.install() 动态注册，电脑上装的是真库；在 tool/ 与 gui/ 里引用一个桌面没有的名字，会在用户机器上 import 就炸。"
+expires_if = "手机版不再替换 uiautomator2 / adbutils 时删。"
+
+[[rule]]
+id = "dev.adb.pinned-platform-tools"
+source = "CLAUDE.md#开发"
+check = "test:test_tap_notice_regressions::GuiTests.test_pinned_adb_covers_every_platform"
+status = "enforced"
+why = "adb 版本漂移会让读屏输出一起变，出问题先要能排除 adb 版本；守卫只保证 ADB_PINNED 三个平台的条目名含 ADB_VERSION、校验值是 64 位十六进制，正文里的版本号与对 Google repository2-3.xml 的 SHA-1 核对仍靠人。"
+expires_if = "安装包自带 adb、客户端不再下载 platform-tools 时删。"
+
+[[rule]]
+id = "dev.hdc.build-time-download"
+source = "CLAUDE.md#开发"
+check = "test:test_hdc_fetch::PlatformTableTest.test_pins_the_official_release_hashes"
+status = "enforced"
+why = "HDC 与共享库共约 19MB，曾经直接入库、永久留在 main 历史里；改成构建期从 OpenHarmony 7.0-Release 下载后，哈希是唯一的信任锚。守卫只比对三张表里的 tarball 与解出文件哈希，官方是否换了包仍靠人按 #898 的核对方式重验。"
+expires_if = "OpenHarmony SDK 有了可直接引用的包管理源、不再按 tarball 哈希取工具时删。"
+
+[[rule]]
+id = "dev.client.data-paths"
+source = "CLAUDE.md#开发"
+check = "code:gui/app.py:ClientData"
+status = "code"
+why = "数据目录与备份目录各自硬编码，会让升级、卸载与备份互相看不见对方的文件；工具模块要惰性取，避免 import 期就绑定路径。"
+expires_if = "客户端改由平台 API 提供数据目录时删。"
+
+[[rule]]
+id = "dev.client.diagnostics-owner"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/diagnostics.py:diagnostics"
+status = "code"
+why = "这段给用户看的文本散在 1808 行的窗口桥文件里时，测一句措辞要构造整个 `Api` 并桩 `adb` 与 `Dispatcher`，加一条诊断行也要在 62 个成员里找位置（#1376）。收进一个模块后整段输出可按 state 直接断言，措辞集中一处；跑本机命令与平台分支留在 `gui/app.py`，所以那边也没有理由再拼一份。"
+expires_if = "客户端不再产出这段诊断文本（例如改由引擎侧统一生成）时删。"
+
+[[rule]]
+id = "dev.client.step-kind-single-owner"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/plan.py:StepKind"
+status = "code"
+why = "「这一步是什么身份」原先散在 plan_tasks() 的 6 处 Task(...)、4 处 not_run(kind=…)（kind= 共 10 处）、retry_plan() 的 6 个对齐键与 coverage_note 的字符串比较里，增删一种步骤没有单一改动点，拼错一处只有真机跑到那条重试路径才现形（#1386）。收成 StepKind 之后跨 gui/ 与 tool/ 是同一个词，`code:` 唯一性检查也盯着它别再长出第二份。"
+expires_if = "步骤身份不再由客户端排程给出（例如改由引擎按脚本段自称）时删。"
+
+[[rule]]
+id = "dev.windows.startup-verdicts"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_win_preflight::StartupAdviceTests.test_motw_wins_over_the_load_branch_when_both_apply"
+status = "enforced"
+why = "启动失败有三种来源（缺 WebView2、MOTW、原文拒载），顺序错了会把带 MOTW 的 dll 报成「需要重装运行时」（#597、#811、ADR-0003）；判据只在 winpreflight.py。"
+expires_if = "Windows 安装包不再用 pywebview 与托管的 dll 时删。"
+
+[[rule]]
+id = "dev.windows.old-install-notice"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_win_preflight::OldInstallTests.test_an_old_install_next_to_a_portable_copy_is_reported"
+status = "enforced"
+why = "免安装版与安装版共用同一个 AppId，便携版完全在注册表之外，旧名「安卓去广告」的安装会一直留着（#814、#872）；判定要看四处键与当前 exe 目录，漏一处会漏提示，少比较一次目录会在新版已顶掉旧版时误提示。"
+expires_if = "免安装版不再与原安装并存，或 Windows 安装版不再走 Inno Setup 的卸载键时删。"
+
+[[rule]]
+id = "doc.numbers.carry-the-baseline"
+source = "CODING_STANDARDS.md#用户可见文档里的数字要能复现"
+check = "none"
+status = "manual"
+why = "「switch_row 14 处由假变真」是「7 个文字节点 × 2 种屏尺寸」的记录条数，写进文档后读者没法重算；#355 的「518 项全过」被 rebase 打回三次（518 → 524 → 527 → 533），换一个更新的绝对数救不了；#356 审查只要求「改成实测值 513」，作者照改 541，main 前进后两个数都不可复现；就算数得对，主副本里还躺着别的会话没提交的用例。写、重算、评审要基线，三处讲的是同一件事——少一处，返工就换个入口再来。`test_source_text` 只拦住「不许写浮动引用」这一半，干净副本与 npm ci 靠人。"
+expires_if = "文档不再写计数、或 CI 直接给出基线数时删；审查意见改由模板带出基线口径、不再靠评审逐条写时也删。"
+
+[[rule]]
+id = "doc.refs.symbols-not-lines"
+source = "CODING_STANDARDS.md#文档指向代码位置用符号名，行号必须带基线"
+check = "test:test_rules_guards::DocGuards.test_doc_refs_symbols_not_lines"
+status = "enforced"
+why = "ADR-0004 初稿把改前基线的行号与改后的位置混写，评审把旧行号当成新文件的行号；CONTEXT.md 也曾指到一行会漂的注释上（320ce35）。机制性断言同理：ADR-0010 的「关键写段」引文与它的反例本身就被查出对不上，`_work()` 的四处写点自 a5d98c5 起就在 `with j.lock:` 内——指认不到代码就是措辞夸大或实现缺漏，连转述它的反例也会跟着漂。"
+expires_if = "文档不再引用代码位置、改由 IDE 跳转或自动生成的索引承担时删；ADR 不再写机制性断言、只记录决定与取舍时也删。"
+
+[[rule]]
+id = "doc.refs.cleanup-on-move"
+source = "CODING_STANDARDS.md#文档指向代码位置用符号名，行号必须带基线"
+check = "test:test_rules_guards::DocGuards.test_doc_refs_cleanup_on_move"
+status = "enforced"
+why = "VIVO_MARKETING 迁到 channel_policy.py 后，docs/09 与测试注释仍指 chan_fast.py 与 gui/app.py，读者按旧路径找不到定义。守卫只核对文档里 `tool/` `devtools/` `gui/` `tests/` `recipes/` 下路径是否存在：符号搬进另一个仍然存在的文件、以及测试注释里的旧路径仍靠 grep 与评审。"
+expires_if = "文档里的代码引用改由机器生成、移动符号时自动重写时删。"
+
+[[rule]]
+id = "dev.tests.mutation-kills-changed-lines"
+source = "CODING_STANDARDS.md#代码改动的充分性由变异测试判定"
+check = "ci:mutation"
+status = "enforced"
+why = "充分性判据原先是「行为变化要有一条会红的用例」，它只证明「测了」，不证明测试能区分行为，空覆盖可以长期存活（#1407、#674）。`tool/` 里落在映射表内的模块改一行，PR 上的 mutation job 就判本次改动行产生的 mutant 是否全部被杀死，summary 同时给出 pragma 条数。门槛是 100%、不设比例：允许比例会立刻出现卡阈值的写法，把功夫花在凑数而不是杀死 mutant 上。覆盖率与 mutation 不能互相替代：覆盖率只管「新增代码有没有被执行到」，没执行到的代码生不出可杀的 mutant；mutation 只管「执行到的代码有没有断言守得住」，跑过但断言抓不住差异的空覆盖只有这一层看得见。等价变异体不是测试能杀死的，所以它是唯一豁免，且只认「语义等价」与「不可达」两条；工具只让 pragma 的数量与位置可见，属于哪一条、为什么，仍靠评审读 diff。"
+expires_if = "mutation 不再是 PR 判据（例如被能直接判定等价变异的工具取代）时删，那时把这条并进新的判据规则。"
+
+[[rule]]
+id = "dev.tests.behaviour-change-needs-red-test"
+source = "CODING_STANDARDS.md#行为变化要有测试直接守住；纯重构要给对拍证据"
+check = "none"
+status = "manual"
+why = "#674 的读屏错误分流只断言了旧树也满足的性质，新旧两边都绿、看着有覆盖。代码侧从 #1415 起由 mutation 判据接管（dev.tests.mutation-kills-changed-lines），但 `recipes/` 的数据改动没有 mutant 可跑，mutation 那一层对它完全看不见；`gui/`（#1429）与手机版替换层（#1430）也还没纳入。这些对象上「搬回旧树看红」仍只能由人跑，守卫用例与空覆盖仍只能靠 docstring 分清，所以这条不能跟着 mutation 一起删。"
+expires_if = "数据改动也有了能程序判定的等价判据（例如按结构派生的行为对拍能直接指出哪条用例抓住了这次差异）时删；`gui/` 与手机版替换层纳入 mutation 只缩短它的适用面，不构成删除条件。"
+
+[[rule]]
+id = "dev.tests.refactor-needs-comparison"
+source = "CODING_STANDARDS.md#行为变化要有测试直接守住；纯重构要给对拍证据"
+check = "none"
+status = "manual"
+why = "「只是搬家」最容易被当成免测：搬家改的是执行顺序与落点，行为可以不变也可以变，不算出差异就没人知道是哪一种。允许差异与样本口径不写清，读数的人没法复算。"
+expires_if = "重构等价性由工具保证（自动重写加快照对拍流水线）时删。"
+
+[[rule]]
+id = "dev.tests.comparison-must-be-falsifiable"
+source = "CODING_STANDARDS.md#行为变化要有测试直接守住；纯重构要给对拍证据"
+check = "none"
+status = "manual"
+why = "对拍只喂成功路径时两边走的都是同一条捷径，零差异不证明任何事：#373 的 29 组对拍没走到 quickapp 与 finally 恢复，两个真 bug 由评审抓出；渠道判定那次用实现自己的词表生成样例，删掉「种草」仍全绿。"
+expires_if = "改前改后的对拍不再是证明等价或差异的手段时删。"
+
+[[rule]]
+id = "dev.tests.stub-and-assert"
+source = "CODING_STANDARDS.md#桩住协作方就断言它被调到"
+check = "test:test_rules_guards::StubGuards.test_patched_collaborators_are_used"
+status = "enforced"
+why = "候选 5 把 via_app_page 改成一行前向壳后，四处 patch 成了哑桩、其中三处继续绿；只有 assert_called_once() 把它们暴露出来。普通 Mock 照单全收实参，签名改了、self 绑错了都不会红，autospec=True 当场报出来。"
+expires_if = "测试替身改由依赖注入给出、不再 patch 模块级名字时删；替身由类型检查或协议替身自动生成时也删。"
+
+[[rule]]
+id = "dev.tests.stubs-follow-the-refactor"
+source = "CODING_STANDARDS.md#桩住协作方就断言它被调到"
+check = "none"
+status = "manual"
+why = "桩住的协作方已经不在调用链上，用例就成了什么都没测的空壳；改不动的桩留着只会骗下一个 patch 它的人（ADR-0011）。"
+expires_if = "调用关系由静态图守护、改完自动报出失效的桩时删。"
+
+[[rule]]
+id = "dev.tests.substitute-identity"
+source = "CODING_STANDARDS.md#桩住协作方就断言它被调到"
+check = "none"
+status = "manual"
+why = "#684 的用例对着一个从没被创建过的值断言，把 clearInterval(pollJob) 改成 clearInterval(undefined) 也全绿。"
+expires_if = "前端不再用全局 timer id 表示待清除的调度、改由可断言的调度对象时删。"
+
+[[rule]]
+id = "dev.errors.sweep-the-receivers"
+source = "CODING_STANDARDS.md#换掉一个 helper 的错误契约时，遍历它的收容点"
+check = "none"
+status = "manual"
+why = "#373 把 run.adb_shell() 从 sys.exit 改成抛 DeviceLost 后，quickapp 的 except (RuntimeError, OSError, ValueError) 开始接住断线并报成组件关闭失败、off 返回 0，cmd_recipe 的 finally 多打一行；两处都是评审逐行读出来的。"
+expires_if = "helper 的终止方式统一成一种、或调用方不再宽泛捕异常时删。"
+
+[[rule]]
+id = "dev.fields.read-declared-directly"
+source = "CODING_STANDARDS.md#`Phone` 与 `tool/phone/` 各对象构造处声明的字段直接读，不用 `getattr` 兜底"
+check = "test:test_declared_fields::DeclaredFieldTests.test_declared_fields_are_read_directly"
+status = "enforced"
+why = "#344 把六个字段收进 Phone 时，locked() 里留了一处 getattr 兜底，回归全绿，直到自查才发现声明与读取不一致。守卫只查 tool/ 里类自己 __init__ 声明过的字段（含 self.W, self.H 这类解包与 default= 关键字写法），范围外的 getattr（如上游库对象的 _process）不管；正文末句「Mock() 冒充走 fixtures.phone_mock()」没有守卫。"
+expires_if = "Phone 改由结构化配置对象构造、字段不再由 __init__ 逐个声明时删。"
+
+[[rule]]
+id = "dev.wait.budget-unit"
+source = "CODING_STANDARDS.md#搬等待 / 重试循环时，先查旧预算按次数还是按时长"
+check = "none"
+status = "manual"
+why = "把 wait_page / off 的 tries 换成 timeout 后单测全绿、本机看不出差别，只有慢读屏对拍才暴露更早放弃。"
+expires_if = "等待预算统一按时间计、不再有按次数的循环时删。"
+
+[[rule]]
+id = "doc.comments.current-ticket"
+source = "CODING_STANDARDS.md#新增注释里的票号是这次做的票"
+check = "ci:comment-tickets"
+status = "enforced"
+why = "一批为 #674 / #675 新写的注释与 docstring 全写成 #662（上一个 PR 的票），CHANGELOG 与提交标题对、注释全错，检索整批漏掉。"
+expires_if = "注释里的票号改由提交信息推导、不再手写时删。"
+
+[[rule]]
+id = "doc.reports.private-infra-stays-local"
+source = "CLAUDE.md#错误日志上报"
+check = "test:test_rules_guards::DocGuards.test_doc_reports_private_infra_stays_local"
+status = "enforced"
+why = "上报服务的地址、数据库与运维入口进了仓库就会被克隆、索引与镜像；`CLAUDE.local.md` 与 `.private/` 是唯一落点。"
+expires_if = "上报服务下线、或改由公开文档说明时删。"
+
+[[rule]]
+id = "doc.release.note-is-the-only-authority"
+source = "CLAUDE.md#发版"
+check = "none"
+status = "manual"
+why = "Release 正文与仓库里的副本会分叉，用户看到的那份才是权威（#448）；README 首段从它复制而不是各写一份。"
+expires_if = "Release 正文改由仓库内的文件生成并发布时删。"
+
+[[rule]]
+id = "doc.release.latest-json-after-release"
+source = "CLAUDE.md#发版"
+check = "none"
+status = "manual"
+why = "不发最新版提示，已经装旧版的用户永远不会知道有新版；文件在官网，步骤在本机 CLAUDE.local.md。"
+expires_if = "客户端改成读 GitHub Releases API 判断新版时删。"
+
+[[rule]]
+id = "doc.release.site-mirror-sync"
+source = "CLAUDE.md#发版"
+check = "none"
+status = "manual"
+why = "国内用户访问不到 GitHub Pages 的那份官网，两份不同步会让下载按钮指向旧版本。"
+expires_if = "官网只剩一份托管、国内可达时删。"
+
+[[rule]]
+id = "doc.release.gitee-upload"
+source = "CLAUDE.md#发版"
+check = "test:test_download_page_gitee::UploaderTest.test_a_tampered_public_download_stops_the_release"
+status = "enforced"
+why = "国内下载走 Gitee，脚本先把包从公开 Release 下载回来核对 SHA256、传完再匿名下载核对（#719）；令牌不进仓库与对话。"
+expires_if = "国内下载改走自建对象存储时删。"
+
+[[rule]]
+id = "doc.release.followup-queue"
+source = "docs/agents/release-followup.md#每次发版后照做"
+check = "none"
+status = "manual"
+why = "新版不送到报告者手上，不催复测就只能一直开着：队列只有发版时过一次，漏一次就多一张没人处理的票（沿用 #544、#560 的教训）。凭用例或现场能关的票在发版前就按 issue-tracker 的判据关掉，队列里剩下的正是真等真机的那批。"
+expires_if = "发版流程自动给报告者发复测通知时删。"
+
+[[rule]]
+id = "doc.issue.ticket-before-work"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "ci:ticket-ref"
+status = "enforced"
+why = "实现完再补票等于跳过 spec 与 triage，PR 会被当成无源改动；分支名不带票号时也串不回验收面。"
+expires_if = "仓库改由外部需求管理系统直接生成分支时删。"
+
+[[rule]]
+id = "doc.review.base-sha-pinned"
+source = "docs/agents/code-review.md#基线钉 SHA"
+check = "none"
+status = "manual"
+why = "别的会话合了 PR 之后 `origin/main` 尖端会把别人的提交算进本分支的改动面，各轴数到不同的树（#684 那轮两轴各报同一条）；审查代理在 cwd 上跑时，cwd 通常是主副本，别的会话未提交的改动与已合并的历史提交同样会混进来，未跟踪的新文件还根本不出现在 `git diff` 里。"
+expires_if = "审查改为按平台给出的 PR diff 运行、基线由平台钉住时删。"
+
+# ---- docs/agents/code-review.md ----
+
+[[rule]]
+id = "doc.review.axis-ownership"
+source = "docs/agents/code-review.md#基线钉 SHA"
+check = "none"
+status = "manual"
+why = "两轴都去数用例总数时各自读到哪棵树看运气，同一条会被报两次；计数归 Standards 轴一次说清，Spec 轴才只看票面覆盖。"
+expires_if = "审查轴合并成一个代理、计数不再需要跨轴对齐时删。"
+
+[[rule]]
+id = "doc.review.freeze-workspace"
+source = "docs/agents/code-review.md#审查期间冻结工作区"
+check = "none"
+status = "manual"
+why = "并发上限 3、五路必然分两批，后一批读到的是更晚的树；候选 1 那轮三个代理读到同一文件的三个快照，一路把刚修好的用例报成「1 红」，另一路把 ADR 里改前的行号当成新文件的行号。"
+expires_if = "审查按提交快照而不是工作区运行、每个代理读到同一棵树时删。"
+
+[[rule]]
+id = "doc.review.default-three-axes"
+source = "docs/agents/code-review.md#轴的分工"
+check = "none"
+status = "manual"
+why = "只跑规范轴会漏掉功能错误，只跑 bug 轴会漏掉破坏当年保护的改动；三类问题各由一轴负责，结论才既能对上文档也能对上历史。"
+expires_if = "审查改由一个代理一次覆盖三类问题时删。"
+
+[[rule]]
+id = "doc.review.extra-axis-for-legacy"
+source = "docs/agents/code-review.md#轴的分工"
+check = "none"
+status = "manual"
+why = "历史包袱重的区域要加「既往 PR / issue 评论」轴，否则只看得见 diff 看不见当年保护过的行为；单开一路「注释一致性」则相反，产出通常只有低置信度措辞问题（候选 1 那轮五路约 70 万 token，其中两路只有这类结论），并进 bug 轴一次问完即可。"
+expires_if = "注释与代码的一致性由工具检查、不再需要人读时删。"
+
+[[rule]]
+id = "doc.review.prompt-contract"
+source = "docs/agents/code-review.md#轴的分工"
+check = "none"
+status = "manual"
+why = "审查代理默认会顺手改代码、往 GitHub 发评论；不把「只读、只回问题清单」写进每路 prompt，改动就会绕过实现者直接落在分支上。"
+expires_if = "审查代理由平台限制成只读、问题清单格式由工具固定时删。"
+
+[[rule]]
+id = "doc.review.conclusion"
+source = "docs/agents/code-review.md#结论去哪"
+check = "none"
+status = "manual"
+why = "结论不外化等于没跑：342 张已合并 PR 里 339 张零 review，外部读不出哪些改动经过交叉校验，下一个接手的会话只能重跑一遍；而 80 分以下的推测条目会把真问题挤到后面，评审得先逐条反驳才能收口。"
+expires_if = "评审改由平台或 CI 自动执行并自动留痕、条目由工具判定时删。"
+
+[[rule]]
+id = "doc.review.verify-before-fix"
+source = "docs/agents/code-review.md#结论去哪"
+check = "none"
+status = "manual"
+why = "代理给的 0–100 置信度不是证据；「撤掉修复就返红」才证明改的是它点的那条，而不是碰巧一起绿了。"
+expires_if = "变异测试进了 CI，返红由工具判定时删。"
+
+[[rule]]
+id = "doc.review.scale-quota"
+source = "docs/agents/code-review.md#规模与配额"
+check = "none"
+status = "manual"
+why = "超过 20 个文件或碰到核心状态机还只跑三轴，改动面铺开后每轴都只能泛读；并发上限 3 也让五路必然分两批。"
+expires_if = "审查并发上限提高、或改动面不再按文件数衡量时删。"
+
+[[rule]]
+id = "doc.review.non-prod-two-axes"
+source = "docs/agents/code-review.md#规模与配额"
+check = "none"
+status = "manual"
+why = "不碰生产代码的 diff 加历史意图轴，产出的多半是规范轴的重述（#684 那轮规格轴与规范轴各报了同一条）。"
+expires_if = "历史包袱改由区域标签自动带出、不再靠加轴时删。"
+
+[[rule]]
+id = "doc.review.hunk-scoped-prompts"
+source = "docs/agents/code-review.md#规模与配额"
+check = "none"
+status = "advisory"
+why = "圈定 hunk 范围比「读整个仓库找相关代码」省一半 token；没有判据，只是成本上的偏好。"
+expires_if = "审查代理自己按 diff 定位、不再需要 prompt 圈范围时删。"
+
+[[rule]]
+id = "doc.review.no-rerun-suite"
+source = "docs/agents/code-review.md#规模与配额"
+check = "none"
+status = "advisory"
+why = "实现刚跑过全量回归，三轴各再跑一遍只是重复；要跑就跑被怀疑的那一条。没有判据，靠人自律。"
+expires_if = "回归耗时降到可以随手重跑、或 CI 结果直接喂给审查代理时删。"
+
+# ---- docs/agents/domain.md ----
+
+[[rule]]
+id = "domain.read-before-exploring"
+source = "docs/agents/domain.md#Before exploring, read these"
+check = "none"
+status = "manual"
+why = "不看词表与相关 ADR 就命名或提方案，产出会用同义词重述已有决定，或者与一条已定案的决定正面冲突。"
+expires_if = "词表与 ADR 由 IDE 或检索工具在提问时自动带出时删。"
+
+[[rule]]
+id = "domain.missing-files-proceed-silently"
+source = "docs/agents/domain.md#Before exploring, read these"
+check = "none"
+status = "advisory"
+why = "这些文件按需惰性创建；缺文件就报「文档缺失」会把正常的空目录当成问题，打断探索。"
+expires_if = "词表与 ADR 在仓库初始化时就一定存在时删。"
+
+[[rule]]
+id = "domain.use-glossary-vocabulary"
+source = "docs/agents/domain.md#Use the glossary's vocabulary"
+check = "none"
+status = "manual"
+why = "词表明确避开的同义词一出现，同一个概念在票、ADR 与代码里就有两个名字，检索与对照都会漏。"
+expires_if = "术语不再靠散文维护、改由结构化词表约束时删。"
+
+[[rule]]
+id = "domain.gap-is-a-signal"
+source = "docs/agents/domain.md#Use the glossary's vocabulary"
+check = "none"
+status = "advisory"
+why = "概念不在词表里时，要么是自造词（该改回既有说法），要么是真的缺口（该记给 /domain-modeling）；不区分就会让两者都悄悄留在代码里。"
+expires_if = "词表由代码里的标识符自动生成、缺口能自动报出时删。"
+
+[[rule]]
+id = "domain.adr-number-from-directory"
+source = "docs/agents/domain.md#Numbering a new ADR"
+check = "none"
+status = "manual"
+why = "`docs/adr/README.md` 的索引要跑生成器才跟上目录，并行会话还会抢号：#447 按当时的列表写了 0009，rebase 时发现 0009 已被占用，只能改成 0010 并重写所有引用。"
+expires_if = "ADR 改由工具按合并顺序分配编号时删。"
+
+[[rule]]
+id = "domain.flag-adr-conflicts"
+source = "docs/agents/domain.md#Flag ADR conflicts"
+check = "none"
+status = "manual"
+why = "静默覆盖一条已定案的决定，读者后来只在 ADR 里看到旧结论、在代码里看到新做法，两边都不知道哪个算数。"
+expires_if = "ADR 之间有机器可查的取代关系（supersedes 字段）时删。"
+
+# ---- docs/agents/triage-labels.md ----
+
+[[rule]]
+id = "doc.triage.five-roles-map"
+source = "docs/agents/triage-labels.md#Triage Labels"
+check = "ci:triage-audit"
+status = "enforced"
+why = "skill 说的是角色名（needs-triage 等），仓库用的是标签字符串；不按这张表翻译，会打出 skill 自己都不认的标签。`## 标签登记` 是这张表的完整版：票上的标签必须都在里面，新标签不登记，`ci:triage-audit` 会点名。"
+expires_if = "仓库直接采用 skill 的角色名作标签、不再需要映射时删。"
+
+[[rule]]
+id = "doc.triage.waiting-for-verify-outranks"
+source = "docs/agents/triage-labels.md#Triage Labels"
+check = "ci:triage-audit"
+status = "enforced"
+why = "它和 ready-for-agent 的票外观一模一样：已修完的 #293 在 2026-10-29 还挂在 `ready-for-agent` 下，下一个会话随时可以拿它再实现一遍。定义与互斥只在这里写，关票判据在 issue-tracker 的「票的生命周期」，其余文档指过来。"
+expires_if = "issue 状态改由平台的原生状态机表达、标签不再承担这个语义时删。"
+
+[[rule]]
+id = "doc.triage.in-progress-is-a-claim"
+source = "docs/agents/triage-labels.md#Triage Labels"
+check = "ci:triage-audit"
+status = "enforced"
+why = "`in-progress` 是认领而不是角色，和 `waiting-for-verify` 不并存；两个标签叠在同一张票上时，读的人分不清是有人在改还是等复测。摘标时机只写在 issue-tracker 的「票的生命周期」里。"
+expires_if = "认领改由平台原生的 assignee 表达、标签不再表示进行中时删。"
+
+[[rule]]
+id = "doc.triage.stale-is-a-modifier"
+source = "docs/agents/triage-labels.md#Triage Labels"
+check = "test:test_stale_scan::MainTests.test_dry_run_lists_candidates_and_never_writes"
+status = "enforced"
+why = "`stale` 只在票没有前进时才该出现，而 GitHub 的 `updatedAt` 会被机器人、AI 评论和标签变更推到最近一次，读它等于永远等不到停摆的票；本机制只看末评作者与那条评论的服务器时间，一条评论都没有时从 `createdAt` 起算（#977）。加标只是把球在谁那边摆出来，报告者随时可能补上缺的信息，自动关闭会把还开得下去的票扫地出门；摘标又能恢复，所以关票留给维护者按现有信息判断（#978）。守卫是判定层只读：`--dry-run` 下除 `issue list` 外不发任何写命令。"
+expires_if = "GitHub 原生 stale 规则接管加标与摘标、标签不再代表维护者的判断时删。"
+
+[[rule]]
+id = "doc.triage.blocked-on-device"
+source = "docs/agents/triage-labels.md#Triage Labels"
+check = "test:test_followup::DiffTests.test_a_blocked_on_device_ticket_never_joins_the_queue"
+status = "enforced"
+why = "把「等一台我们没有的机器」混进复测队列，发版时就变成催不动的票：报告者验不了，队列也说不清为什么催了没反应；混进停摆扫描则把设备缺口误判成报告者不回话。人工打标、有新证据就摘，是因为「这台机器我们有没有」没有台账，自动判定只会猜错。已有行留着不删：删掉会连机型与要观察的输出一起丢，与「一半过期的合列行不删」同一条取舍（#989）。"
+expires_if = "本机设备台账稳定到能自动判定哪张票卡在缺的机器上时删。"
+
+[[rule]]
+id = "doc.triage.one-category-label"
+source = "docs/agents/triage-labels.md#分类标签"
+check = "ci:triage-audit"
+status = "enforced"
+why = "分类是筛选与统计的口径；2026-11-01 复查时全库 150 张 open 票里有 8 张缺分类、3 张双分类，按分类检索会漏票。"
+expires_if = "issue 类型改由 GitHub 原生 issue type 表达时删。"
+
+[[rule]]
+id = "doc.triage.new-device-is-a-topic"
+source = "docs/agents/triage-labels.md#分类标签"
+check = "none"
+status = "manual"
+why = "把 `新机型` 当第三个分类用，分类就不再互斥；它是主题标签，机型请求仍按 `enhancement` 处理并同时保留它，才能既按类型统计又按主题检索。"
+expires_if = "机型请求有独立的 issue 模板与类型、不再靠主题标签时删。"
+
+[[rule]]
+id = "doc.triage.grilling-boundary"
+source = "docs/agents/triage-labels.md#Triage 与 grilling 的边界"
+check = "none"
+status = "advisory"
+why = "`/triage` 自行发起 grilling 会把初筛变成一轮方案讨论，待定的决定还没写进票面就先聊散了；grilling 由用户单独触发。"
+expires_if = "triage 与 grilling 合并成一个流程时删。"
+
+# ---- docs/agents/issue-tracker.md ----
+
+[[rule]]
+id = "doc.tracker.gh-cli-for-everything"
+source = "docs/agents/issue-tracker.md#Issue tracker: GitHub"
+check = "none"
+status = "advisory"
+why = "票、PR 与评论都只在 GitHub 上；换一个客户端或手写 API 调用会让取数口径（comments、labels、association）与这里的命令对不上。"
+expires_if = "issue 迁移到别的平台时删。"
+
+[[rule]]
+id = "doc.tracker.issue-command-recipes"
+source = "docs/agents/issue-tracker.md#Conventions"
+check = "none"
+status = "advisory"
+why = "这一节是操作清单而不是约束：照抄能省一次试错，换成等价的 gh 调用不算违规，所以没有判据。"
+expires_if = "命令清单改由 skill 自带、本仓库不再维护时删。"
+
+[[rule]]
+id = "doc.issue.claim-command"
+source = "CLAUDE.md#Issue tracker"
+check = "test:test_claim::PinnedContractTests.test_the_command_and_its_exit_codes_are_pinned"
+status = "enforced"
+why = "认领以前只写在 issue-tracker.md 里、没有命令，`/implement` 的流程里根本没有这一步：2026-11-10 #906 被两路会话同时实现，票上始终零评论、标签从没动过（#932）。一条命令把认领记录写进 `--comments`（实现会话必读的载荷），标签只是随附信号；同账号下的两路会话靠 worktree 散列区分身份。"
+expires_if = "认领改由平台原生 assignee 或排他队列表达，且实现会话的必读载荷里带持有者时删。"
+
+[[rule]]
+id = "doc.issue.claim-removes-ready"
+source = "CLAUDE.md#Issue tracker"
+check = "code:devtools/claim.py:mark_claimed"
+status = "code"
+why = "`ready-*` 与 `needs-triage` 的意思是「在待办池里等人挑」；认领时留着它们，别的会话会再挑一次同一张票。`stale` 的意思是「球在报告者那边」，认领之后不成立；`--abandon` 不把它加回来，把票还给待办池，要不要再标由下一次扫描重判。"
+expires_if = "派单改由平台原生 assignee 加队列机制承担时删。"
+
+[[rule]]
+id = "doc.issue.in-progress-until-merge"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "code:devtools/claim.py:command"
+status = "code"
+why = "PR 开着但没合并时改动不在 main，别人仍可能拿同一张票再做一遍；两个标签同时挂着又分不清是在改还是等复测。时机只在这里写，其余文档指过来。"
+expires_if = "开工到合入由同一条流水线独占、无法被第二个会话接手时删。"
+
+[[rule]]
+id = "doc.issue.merge-is-the-boundary"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "none"
+status = "manual"
+why = "「已经做完」的唯一判据是合入 main，PR 开着不算：`--release` 之所以只在合入后才跑，是因为 PR 开着时改动还没进 main，同一个账号下的第二个会话仍可能拿同一张票重做一遍（#932）。`claim.py` 只提供 `--release` 这个动作、查不到 PR 是否已合入，时机只能靠人读文档判断。"
+expires_if = "PR 合入前就能把改动锁在主线可见处（例如平台原生 merge queue 独占）时删。"
+
+[[rule]]
+id = "doc.issue.abandon-restores-labels"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "code:devtools/claim.py:finish"
+status = "code"
+why = "弃单只摘 in-progress 不恢复原来的 ready-* / needs-triage，标签就烂在票上：既不在待办池里，也没人知道为什么停，下一个会话不敢碰。"
+expires_if = "标签历史由平台自动保留并可一键回滚时删。"
+
+[[rule]]
+id = "doc.issue.number-from-output"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "none"
+status = "advisory"
+why = "并行会话会占用按顺序推出来的编号；照 gh issue create 打印的 URL 取号，互链才不会指到别人的票。"
+expires_if = "开票后由工具直接回填编号与互链时删。"
+
+[[rule]]
+id = "doc.issue.close-on-merge"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "none"
+status = "manual"
+why = "合入即关（需真机复测的例外，见 waiting-for-verify），否则已修的票会一直留在待办池里；票里没做的 Follow-up 要转进跟踪票，拖着这张票会让它永远关不掉。"
+expires_if = "issue 与 PR 按平台原生关联自动关闭时删。"
+
+[[rule]]
+id = "doc.issue.close-on-evidence"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "none"
+status = "manual"
+why = "大量挂着 waiting-for-verify 的票其实用假页面或单测就能证明，却没有一条判据允许维护者凭它们关票，于是无限期挂着，积压不可度量；关票不写清凭哪种证据，后来的人分不清这次关闭是凭证据还是凭印象，口头确认还会被记成「已确认」。判据复用 dev.tests.behaviour-change-needs-red-test，不新造标准（#1123、#1127）。"
+expires_if = "关票由平台按关联证据自动判定、或 waiting-for-verify 不再靠人工关时删。"
+
+[[rule]]
+id = "doc.issue.ticket-is-spec"
+source = "docs/agents/issue-tracker.md#票的生命周期"
+check = "none"
+status = "manual"
+why = "Spec 审查只认票面；grilling 定下的交付物漏写，已批准的东西会在审查里被报成 scope creep。"
+expires_if = "spec 改由独立文档承载、票只做索引时删。"
+
+[[rule]]
+id = "doc.pr.same-states-split-by-kind"
+source = "docs/agents/issue-tracker.md#Pull requests as a triage surface"
+check = "none"
+status = "manual"
+why = "外部 PR 和 issue 走同一套标签，但机型/清单类与核心行为类的处置不同；不先按类型分，要么把该重写的外部实现整单合进来，要么把一张只改配方表的 PR 当成架构提案退回。"
+expires_if = "PR 模板强制按类型分栏、处置方式从模板取时删。"
+
+[[rule]]
+id = "doc.pr.device-pr-three-checks"
+source = "docs/agents/issue-tracker.md#Pull requests as a triage surface"
+check = "none"
+status = "manual"
+why = "机型 PR 只靠 CI 挡不住四件必查的事：开关换成配方自己逐个点、确认框自己写 helper、CHANGELOG / README 机型表 / 清单三处不齐、脚本与 `adapt gen` 的骨架不同形。`p.confirm()` 只是「可能点到确认按钮」的匹配，不是「弹窗存在」的判据，所以这几项不能省；第四条（#1247）挡的是「文档说骨架长什么样、生成器不是那个样」——新脚本照文档写、生成器却给出另一种形状，两边都会有人照抄。机器侧只有骨架那几行有守卫（`tests/test_adapt_cli.py` 的 `DraftGenTests`），其余仍靠人。"
+expires_if = "配方改由引擎统一的 DSL 表达、这几件事不再有手工写法时删。"
+
+[[rule]]
+id = "doc.pr.core-pr-reimplement"
+source = "docs/agents/issue-tracker.md#Pull requests as a triage surface"
+check = "none"
+status = "manual"
+why = "外部 PR 常夹带与本仓库模型冲突的写法（ADR 与模块边界在对方看不到的上下文里）；整单合并会把冲突一起带进来。"
+expires_if = "仓库对外开放到外部 PR 能完整跑一遍架构审查时删。"
+
+[[rule]]
+id = "doc.pr.triage-filter"
+source = "docs/agents/issue-tracker.md#Pull requests as a triage surface"
+check = "none"
+status = "manual"
+why = "维护者自己的 PR 进 triage 队列会与 issue 池重复计数；只留 CONTRIBUTOR / FIRST_TIME_CONTRIBUTOR / NONE 才是外部请求面。"
+expires_if = "外部 PR 有独立队列、不再与 issue 共用 triage 时删。"
+
+[[rule]]
+id = "doc.pr.shared-number-space"
+source = "docs/agents/issue-tracker.md#Pull requests as a triage surface"
+check = "none"
+status = "advisory"
+why = "issue 与 PR 共用一个编号空间，裸 #42 可能是任一种；没有判据，只是读票时的习惯。"
+expires_if = "平台给 PR 单独编号时删。"
+
+[[rule]]
+id = "doc.wayfinder.protocol"
+source = "docs/agents/issue-tracker.md#Wayfinding operations"
+check = "none"
+status = "advisory"
+why = "这一节是 /wayfinder 的操作协议（map / child / blocking / frontier / claim / resolve），没有可违反的断言；登记在此只让它出现在索引里。"
+expires_if = "仓库不再使用 /wayfinder、或它自带这份协议时删。"
+
+# ---- docs/agents/release.md ----
+
+[[rule]]
+id = "doc.release.outpack-then-release"
+source = "docs/agents/release.md#两个阶段"
+check = "none"
+status = "manual"
+why = "tag 是发版与 main 之间唯一的锚点。tag 若在发版那一刻打、必然指向当时的 main 尖端，main 就不能独立演进，发出去的也永远是最新代码而不是验证过的那一份；两段分开后，没进 tag 的改动不算这一版，进了 tag 的提交不能再改写（#1115）。"
+expires_if = "发版改由流水线按内容哈希出包、不再依赖 tag 时删。"
+
+[[rule]]
+id = "doc.release.two-readers"
+source = "docs/agents/release.md#两个落点，两个读者"
+check = "none"
+status = "manual"
+why = "CHANGELOG 给维护者、Release 正文给用户；把维护者口径的字样（函数名、基线 SHA）搬进正文，用户读不出「现在会怎样」，把用户口径搬进 CHANGELOG 则让条目膨胀成段落。"
+expires_if = "CHANGELOG 不再对外发布、只剩一种读者时删。"
+
+[[rule]]
+id = "doc.release.note-sources"
+source = "docs/agents/release.md#正文的原料"
+check = "none"
+status = "manual"
+why = "只凭记忆写正文会漏掉合并的 PR 与「其他」里的内部改动；原料固定取「上次发版后合入的 PR」与 `## 未发布` 两边，并按用户会不会遇到筛选。"
+expires_if = "Release 正文改由 PR 列表自动生成时删。"
+
+[[rule]]
+id = "doc.release.symptom-in-user-words"
+source = "docs/agents/release.md#正文的格式"
+check = "none"
+status = "manual"
+why = "用户按症状（「关快应用后快递卡片打不开」）判断自己遇没遇到，按实现原因（「平台包被挂起」）写，他会跳过整条。"
+expires_if = "正文不再面向最终用户时删。"
+
+[[rule]]
+id = "doc.release.never-omit-unverified"
+source = "docs/agents/release.md#正文的格式"
+check = "none"
+status = "manual"
+why = "把「没有真机复测」写成「已验证」或「应该没问题」，报告者会跳过复测，问题留到下一版才被发现；而笼统一句「没有真机复测」又分不出「有用例覆盖」与「只在模拟器上看过」，读者判断不了这一版的风险缺在哪一层。用计数或百分比描述这几层会变成过期的复合数（用例数那条见 doc.release.count-regression-once）。"
+expires_if = "每版都有真机复测、这句不再需要时删。"
+
+[[rule]]
+id = "doc.release.count-regression-once"
+source = "docs/agents/release.md#正文的格式"
+check = "none"
+status = "manual"
+why = "用例数写成拼接或推算的复合计数就没有任何一次运行对得上；跑两遍或从别处抄数，正文验证行与 CHANGELOG 那一行的两个数字也会互相对不上。只写第 1 步 discover 那一次的输出，且只写一次；两版解释器结论不一致时以 3.12 的发版构建为准。"
+expires_if = "正文不再写用例数时删；验证数字由平台在发版时统一给出时也删。"
+
+[[rule]]
+id = "doc.release.credits-from-authors"
+source = "docs/agents/release.md#致谢谁"
+check = "none"
+status = "manual"
+why = "凭印象致谢会漏人、也会写进没有贡献的人；名单从本版合并的 PR 与「分析被采纳、本仓库重实现后关闭」的 PR 取，去掉 OWNER / MEMBER / COLLABORATOR，写 @handle 而不是笼统称呼。"
+expires_if = "致谢由平台按贡献自动生成时删。"
+
+[[rule]]
+id = "doc.release.search-index-lag"
+source = "docs/agents/release.md#致谢谁"
+check = "none"
+status = "advisory"
+why = "GitHub 搜索索引有延迟，刚合上没几小时的 PR 可能查不到；对着本版 PR 列表手工补一遍即可，没有判据。"
+expires_if = "致谢取数改走 Releases API、不再依赖搜索索引时删。"
+
+[[rule]]
+id = "doc.release.apk-ships-with-desktop"
+source = "docs/agents/release.md#手机版 APK"
+check = "none"
+status = "manual"
+why = "手机版与桌面版同一版发布，但签名与分发由 owner 掌握；把它当成发版流水线的一步，会让没有证书的机器卡在打包上。"
+expires_if = "APK 改由 CI 签名并随 Release 自动产出时删。"
+
+[[rule]]
+id = "doc.release.android-ci-gate"
+source = "docs/agents/release.md#手机版 APK"
+check = "ci:assemble"
+status = "enforced"
+why = "Kotlin 侧此前没有任何 CI 覆盖，`Shell.kt` 编译不过能一路进 main（#678）；`android.yml` 的 assemble job 编译 debug 并跑协议层 JVM 单测，不产出发版产物（#856）。"
+expires_if = "手机版不再用 Gradle 构建、或发版流水线自己编译 APK 时删。"
+
+[[rule]]
+id = "doc.release.apk-link-sync"
+source = "docs/agents/release.md#手机版 APK"
+check = "ci:assets"
+status = "enforced"
+why = "Release 里有 APK 而下载区还写「随下一版发布」，用户就找不到包；上传脚本按 Release 现有文件现算清单，链接不同步会让 Gitee 那一版多传的对象没人指向。`release-assets.yml` 的 `assets` job 每周取一次 Release 资产与 `REL.files` 比对，文件名、大小与 sha 三类都查，不一致就红并分行列出两侧的值；取数失败走退出码 2，网络抖动不当成不一致。job 只盖 `index.html` 这一处：正文里的 README 下载区与 `docs/手机版教程/README.md` 的「下载」节它看不见，那两处仍靠人工（沿用 #1003）。"
+expires_if = "下载页改由 Release 资产自动渲染时删。"
+
+[[rule]]
+id = "doc.release.product-contract-check"
+source = "docs/agents/release.md#出包点（维护者）"
+check = "none"
+status = "manual"
+why = "动了 `AGENTS.md` §1 的契约或实现侧对应的名单（`run.py` 的 NEVER、`polarity.NEG_PREFIX`、`off()` 的走向），用户侧 agent 的行为就变了；正文不提这一句，用户会在下一版发现步骤对不上。"
+expires_if = "`AGENTS.md` 随实现自动生成、契约变化不再需要人工转述时删。"
+
+[[rule]]
+id = "doc.release.sha-and-credits-before-publish"
+source = "docs/agents/release.md#发版动作（owner）"
+check = "none"
+status = "manual"
+why = "发布前不核对每个包（含 APK）与 `SHA256SUMS.txt` 一致，装不上的包会直接发出去；致谢名单同一刻核对，发布后再改只能编辑已公开的正文。"
+expires_if = "校验清单改由流水线生成并比对时删。"
+
+[[rule]]
+id = "doc.release.apk-id-android"
+source = "docs/agents/release.md#发版动作（owner）"
+check = "test:test_rules_guards::ReleaseGuards.test_doc_release_apk_id_android"
+status = "enforced"
+why = "APK 条目的 `id` 逐字写 `android`：卡片角标、手机端高亮与 `baidu_rows.py` 生成的安装说明都按它匹配，换一个 id 线上就看不到手机版。`ReleaseGuards.test_doc_release_apk_id_android` 冻结整个 id 集合，并顺带核对每条 `file` 的文件名里那段版本号等于 `REL.version`（#1003）。"
+expires_if = "下载页不再用 id 区分平台时删。"
+
+[[rule]]
+id = "doc.release.gitee-portable-wording"
+source = "docs/agents/release.md#发版动作（owner）"
+check = "none"
+status = "manual"
+why = "国内走 Gitee 时 Windows 访客只拿得到免安装版，它不替换也不卸载旧版；正文、下载页、README、docs/08 与 Gitee 发行版正文各覆盖自己那一处，页面写了不代表正文可以省；程序启动时的那条提示（#872）只在两个程序已经并存时出现，也不替代正文。"
+expires_if = "Gitee 也收 Windows 安装版、免安装版不再独占国内渠道时删。"
+
+[[rule]]
+id = "doc.release.changelog-close-before-tag"
+source = "docs/agents/release.md#出包点（维护者）"
+check = "none"
+status = "manual"
+why = "验证行里是打 tag 那一刻跑出来的数；tag 之后再改这个提交（rebase、force-push），产物与源码就对不上了。收口因此放在出包点、打 tag 之前，而不是发版时（#1115）。"
+expires_if = "验证行由工件生成、不再手写时删。"
+
+# ---- docs/agents/release-followup.md ----
+
+[[rule]]
+id = "doc.release.followup-version-gate"
+source = "docs/agents/release-followup.md#每次发版后照做"
+check = "none"
+status = "manual"
+why = "让报告者跑旧版去验新代码，只会再收一份重复上报，还会把「没修好」的结论记到新版本头上。"
+expires_if = "催复测通知由流水线按版本自动筛选时删。"
+
+[[rule]]
+id = "doc.release.followup-request-template"
+source = "docs/agents/release-followup.md#每次发版后照做"
+check = "none"
+status = "manual"
+why = "复测请求只说「好了吗」，报告者没法判断，只会再发一张截图；每条票留一条请求、写清装哪个版本、看哪一行、正确长什么样，回执才直接可判。"
+expires_if = "复测结果由客户端自动上报、不再需要人贴输出时删。"
+
+[[rule]]
+id = "doc.release.followup-close-or-reopen"
+source = "docs/agents/release-followup.md#每次发版后照做"
+check = "none"
+status = "manual"
+why = "确认后不关票，`waiting-for-verify` 会一直压在队列里；失败后不摘标改回 `needs-triage`，日志就不是新证据而是一次没人处理的复测。"
+expires_if = "issue 状态由报告者的客户端回执自动推进时删。"
+
+[[rule]]
+id = "doc.release.followup-pending-feedback-is-not-verify"
+source = "docs/agents/release-followup.md#待真机反馈（不是 `waiting-for-verify`）"
+check = "none"
+status = "manual"
+why = "缺真机数据（代码还没动）与「已修等确认」是两回事；挂错标签，要么让待实现的问题看起来已经修了，要么让等数据的票被当成复测催。"
+expires_if = "缺数据的票改由 issue 模板字段区分时删。"
+
+[[rule]]
+id = "doc.release.followup-why-not-ready"
+source = "docs/agents/release-followup.md#为什么不用 `ready-for-agent` 顶着"
+check = "none"
+status = "manual"
+why = "已修完只等真机确认的票，外观和待实现的票一模一样；2026-10-29 两种误判各发生过一次——一次被从头重做，一次被当成缺诊断数据。"
+expires_if = "队列改由平台原生状态表达、不再靠标签区分时删。"
+
+# ---- CONTEXT.md ----
+
+[[rule]]
+id = "domain.confirm.residual-note-only"
+source = "CONTEXT.md#执行"
+check = "code:tool/phone/screen.py:Screen"
+status = "code"
+why = "残留确认框把整页盖成遮罩，查找失败只剩「没找到」、渠道页只剩「开关 0 个」，读者会当成这一版没适配（#557）；顺手点掉它等于替脚本做了「要不要停」的决定，而这个决定属于脚本里的 require。residual_confirm() 只读、弹窗留着不动，Screen.confirm_target() 返回坐标而不是动作；tests/test_phone_toggler.py 的残留确认框一组守的是那句说明挂得上去，不守「没点」。"
+expires_if = "失败说明改由结构化诊断字段给出、脚本自己就能判断要不要点掉残留弹窗时删。"
+
+[[rule]]
+id = "domain.steps.optional-entry-not-unfinished"
+source = "CONTEXT.md#执行"
+check = "code:tool/recipe_runtime.py:Runtime"
+status = "code"
+why = "可选入口经 maybe() / p.entry() 找不到只返回 False，不记 FAILED_STEPS、退出码仍是 0；记成未完成，没装某个 App 的机型会整段失败。与 dev.navigation.raise-vs-false 相邻但不同：那条判写脚本时该选哪个方法（该 raise 的写成返回 False 就是 #776，段内空跑还按成功记），这条判引擎把哪种失败算进退出码。方法选择的对照表在 docs/04 的「该用哪个导航方法」。实现在 `preamble()` 注入的 `maybe` 闭包里。"
+expires_if = "可选入口与必需入口统一成一种失败语义、脚本不再自己选时删。"
+
+[[rule]]
+id = "domain.steps.skip-ledger"
+source = "CONTEXT.md#执行"
+check = "code:tool/recipe_runtime.py:Runtime"
+status = "code"
+why = "「按约定不跑」与「没跑成」共用一个台账时，结果页会把型号 / 版本不符、要机主手动进入的段算成失败并可重试，重跑还是同样跳过。跳过台账独立、不进 failed_steps 事件，退出码只看失败台账（#838、ADR-0029）。实现在 `preamble()` 注入的 `skip` 闭包里。"
+expires_if = "结果页与退出码改由单独的结局字段表达、不再从台账推断时删。"
+
+[[rule]]
+id = "dev.recipes.safe-mode-page-wide-skip"
+source = "docs/04-给新机型写脚本.md#本机例外函数"
+check = "test:test_catalog::PageWideTests.test_page_wide_units_start_with_a_safe_mode_exit"
+status = "enforced"
+why = "安全模式下 `off()` 只关点名的开关，整页关闭的段落一个都点不到；段落再回读「必须全关」就稳定记成失败，用户看到的是「没关掉」而不是「这段没做」（#909 的 PKT110 上报）。出口写成段体第一句（或数据里的 `skip_in_safe_mode` op），是因为写在后面等于先翻页、再判没关掉，失败现场与结论都指向错的环节。"
+expires_if = "安全模式不再限制整页关闭（能安全地按页面结构判断该关哪些）时删。"
+
+[[rule]]
+id = "dev.recipes.skip-passes-through-helpers"
+source = "docs/04-给新机型写脚本.md#本机例外函数"
+check = "none"
+status = "manual"
+why = "「先试直达、失败再走菜单」的助手按 `except RuntimeError` 收下「这条路不通」；跳过若被它吞掉，这一段会从跳过退化成走菜单后的空跑或假失败，用户看到的是「没关掉」而不是「这台机没有这个 App」（#908 的 Redmi 15 5G）。判据只认类型（`SkipStep`）：按中文文案判会在措辞调整时静默失效。机器判据探过（#1002）：AST 查「宽捕获的 try 体可能抛跳过、块里又没有 raise」会命中 PLZ110 / PMX110 的 `hide_carousel`（经 `read_switches` → `page` 可能按跳过收场，是真命中，修它要改机型脚本行为），判据还依赖一份「哪些调用会抛跳过」的名单，引擎新增跳过出口时会静默漏判——故仍记 manual，探针输出在票面。"
+expires_if = "`Phone.start()` 不再用异常表达「本机没装」时删。"
+
+[[rule]]
+id = "dev.deps.dependency-review"
+source = "CLAUDE.md#开发"
+check = "ci:dependency-review"
+status = "enforced"
+why = "仓库此前没有任何依赖安全检查：没有 dependabot.yml、没有依赖审查 workflow，Dependabot alerts 因要 admin 权限打不开（404），而本账号只有 write（#859）。依赖版本又是刻意钉死的（uiautomator2 在手机上被 u2.py 顶掉），版本更新型 PR 每张都要重新验真机，是纯噪音。所以改由 workflow 承担：PR 侧卡新增高危漏洞依赖、每周扫存量；两个 job 都只让问题可见，拦合并要分支保护。"
+expires_if = "开了 Dependabot（版本更新或安全更新），或依赖不再钉版、改由平台托管升级时删，两个 workflow 一起撤。"
+
+[[rule]]
+id = "dev.recipes.module-body-shape"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "none"
+status = "manual"
+why = "机型脚本的数据形态是 `.toml` 页面树，唯一装载点是 `tool/catalog`（#1268）。同目录例外 `.py` 只是普通模块：函数收 `(p, rt, …)`、顶部显式 import 库，装载器把它 exec 进一个普通命名空间供 `code=` 与钩子按名字取。导入不产生设备动作；别再往里写注入、执行式段或模块级动作。"
+expires_if = "例外函数进一步数据化、不再需要 exec 命名空间时删。"
+
+[[rule]]
+id = "dev.recipes.shared-sections"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_recipe_nav::SharedLibraryTests.test_shared_impls_are_used_by_at_least_two_families"
+status = "enforced"
+why = "库按家族拆开后（#1269），归属判据按**家族数**算（家族取自 `entries.FAMILY`）：只被一个家族用到的进 `recipe_lib/<家族>.py`，被 ≥2 个家族用到的进 `recipe_lib/shared.py`，家族文件允许单脚本变体。两条机械守卫在 `tests/test_recipe_nav.py`：反向 `SharedLibraryTests` 要求 `shared.py` 的每个实现被 ≥2 个家族使用（按实际调用点与调用图算，分派器不把调用方的家族传给家族实现）；正向 `PromotionTests` 要求例外 `.py` 里的同名助手出现在 ≥2 台机型（或本地重定义了库实现）时必须升格进 `recipe_lib`。「没有执行作用域、没有工厂闭包、没有同名覆盖」这一半（注入面 #1268）没有返红的守卫，靠审查：往库里加实现时写进 `recipe_lib` 的普通函数与 `__all__`，别再引入第二套名字注入。"
+expires_if = "若机型库改成按机型（而不是按家族）归属、改回单一模块，或 `shared.py` 被别的共享形态取代 / 引入新的名称注入机制时重议。"
+
+[[rule]]
+id = "dev.catalog.op-kinds-declared-once"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_catalog::OpKindDeclarationTests.test_every_declared_kind_has_a_handler"
+status = "enforced"
+why = "一种 op 的知识原先分散在四张名单里（`OP_KEYS` / `_HANDLERS` / 事实层的降级分支 / 末尾那条 `elif …: pass`），其中三张之间没有任何守卫：漏 handler 要等真机走到那条 op 才 `KeyError`，漏事实层登记会让词库与入口速查静默少一条记录。本仓最主要的 bug 形态就是「静默成功 / 静默跳过」，这里正是一例（#1354）。#1357 沿用这四个分区，把允许键、必填键、子 op 键、不产出事实与词条来源收成 `OPS` 里的一条 `OpSpec`，处理器表与降级分支仍是显式代码，所以「声明 ≡ 代码」仍需守卫。七条用例各守一个分区（声明与处理器表相等、子 ops 声明 ≡ 允许键里的 ops/else_ops、词条键 ⊆ 允许键、必填键 ⊆ 允许键、未登记 kind 投影报错、逐 kind 投影不抛、事实类产出非空），全部用行为探测而不扫源码字面量，投影函数将来改成表驱动也不会假红。"
+expires_if = "处理器表与事实层的降级分支也并进 `OPS`、声明与代码不再分家时删（`OPS` 本身已是一份声明，见 #1357）。"
+
+[[rule]]
+id = "dev.lib.single-walk"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "code:tool/recipe_source.py:library_hits"
+status = "code"
+why = "「这份脚本经共享库实现还能关到哪些名字、用到哪些入口」原先在词库与入口速查各写一份递归，同源而不同步：一份按调用有没有归属模块筛、另一份不筛；一份把 import 过但没调用的实现也算上、另一份不算。不筛的那一侧让 PKT110 把段函数里嵌套同名本地函数的库版白扫了一遍（#1352）。收进 `library_hits()` 之后改下扫口径只改一处，两份生成物的逐字断言仍守输出。"
+expires_if = "库实现不再按名字表定位、或两个消费方都不再需要下扫时删。"
+
+[[rule]]
+id = "dev.recipe.lib-not-import-fast"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_rules_guards::RecipeLibGuards.test_library_layer_does_not_import_the_facade"
+status = "enforced"
+why = "`tool/fast.py` 同时是门面、引擎名词的集散地与异常类的老家：`ScreenLocked` 原先定义在门面里，库层与运行时写成函数内 `from fast import …`，`recipe_runtime` 还靠这句绕开它与 `recipe_kit` 的环边——「库不依赖引擎」只能读代码确认，而把 `LIBRARY` 搬进 `recipe_lib` 时那条休眠的环会真的活过来。判据是名字的归属而不是处数：`bounds` / `icon_hit` 属 `row`、`want_state` 属 `polarity`、`ScreenLocked` 属 `phone.errors`（#1335 已把异常定义搬进 `phone/errors.py`、库层改成模块级直取，这条守卫挡的是回退）。"
+expires_if = "`fast` 不再是引擎唯一的出口模块（门面与 re-export 一并收掉）时删——那时没有门面可经。"
+
+[[rule]]
+id = "doc.pr.docs-and-generator-in-sync"
+source = "docs/agents/issue-tracker.md#Pull requests as a triage surface"
+check = "test:test_adapt_cli::DraftGenTests.test_docs_04_shows_the_same_skeleton"
+status = "enforced"
+why = "新机型的脚本骨架有两份写法：docs/04 给人看、`adapt gen` 给机器写。两份不同形时，照文档手写的数据会缺 op 或段形状写错，照生成器写的人又看不出骨架长什么样——两边都有人照抄，所以第四查要挡它（#1247）。机器守卫钉住骨架那几行（`model = \"PLP120\"`、`models = [\"PLP120\"]`、`build = \"\"` 与生成器产出的每一行 op），文档与生成器任缺一行即红；骨架的其余内容仍靠人对照。"
+expires_if = "生成器不再产出草稿、或 docs/04 与生成器共用一份模板时删。"
+
+[[rule]]
+id = "dev.tool.engine-toolchain-seam"
+source = "docs/ARCHITECTURE.md#函数级细节"
+check = "test:test_tool_package::ToolPackageSeamTests.test_module_lists_match_the_filesystem"
+status = "enforced"
+why = "「什么进 APK」由 `syncEngine` 的整目录 glob 决定，往 `tool/` 放一个新脚本它就自动进包——搬移前 `tool/` 顶层 56 个模块里 19 个是只在 CI 与本机跑的仓库工具链，占 `tool/` 体积的 22%，就这样悄悄发到手机上（#1389）。守卫把两份冻结名单（引擎 43、工具链 21）钉在文件系统与 import 可达性上：加一个不该随包的脚本即红，引擎 import 了工具链也即红（#1390）；搬进 `devtools/` 之后名单的内容不变，`tool/` 与 `devtools/` 各自与名单全等（#1391）。"
+expires_if = "打包改成显式文件名清单、不再整目录 glob 后，「路径 = 归属」不再需要这份名单兜底时删；ADR-0041 的边界被取代时一并删。"
+
+[[rule]]
+id = "dev.tests.family-carries-cases"
+source = "CLAUDE.md#开发"
+check = "test:test_family::FamilyRegistryTests.test_every_family_matches_its_snapshot"
+status = "enforced"
+why = "一条用例可以悄悄消失而无人发现：owner 是票号、票不会失效，删掉一条 case 既没有守卫报红，`tests/` 也不进覆盖率口径，计数看不见。族把 case 的 owner 换成它依赖的结构项，四个族的 `violations()` 一次查清「case 集合对不上快照、句柄指向已消失的结构项、产出偏离快照」三件事。没有这个聚合守卫，某个族自己的自检被删也无处可见——删一条 case 曾静默通过，靠它才可判。"
+expires_if = "四个族都不再承载 case（族被别的承接形态取代）、或「case 集合与结构项一致」改由另一条守卫覆盖时删。"
+
+[[rule]]
+id = "dev.phone.script-surface"
+source = "CLAUDE.md#开发"
+check = "test:test_phone_facade::ScriptSurfaceTests.test_the_real_tree_only_uses_declared_names"
+status = "enforced"
+why = "同一个动作在门面上原本有两条访问路径：`p.d.click` 走 uiautomator2 原生点击，`Screen.click` 走 `input swipe x y x y 80` 并带尺寸与越界校验——WKL-AN20 因此走了没有守卫的那一条，同一件事在四台机型上出现两种点击行为。只修最响的那一条没有用：`p.serial` / `p.systemui_text` / `p.d(...)` 选择器这些同构泄漏会一个个长回来，每次都要读代码才发现。声明（`tool/phone/surface.py` 的 `SCRIPT_SURFACE`）是脚本能碰的名字的唯一清单，`recipes/` 与 `recipe_lib/` 里出现清单外的 `p.<名字>` 即红（#1477）。"
+expires_if = "脚本不再直接吃 `Phone`（改成显式的数据 + 运行时调用）时，「脚本面」这个概念随之消失，删。"

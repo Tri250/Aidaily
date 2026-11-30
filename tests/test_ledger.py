@@ -1,4 +1,4 @@
-"""变更账本与单条还原（ADR-0014，2.0.0 M-05 底座）。
+"""变更账本与单条还原（ADR-0046，2.0 方案 M-05 底座，随 v0.4.5 对齐移植）。
 
 账本条目只写实际观察到的结论（rc==0 才算生效）；还原命令的参数只从
 白名单方法里取；串号精确匹配，坏文件跳过；给前端的账本先脱敏。
@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tool"))
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tool"))
 
 import ledger
 from fixtures import FakeProc, FakeRunner, job_stub
@@ -27,7 +27,7 @@ def chan(title="关闭营销通知", pkg="com.a", cid="promo", name="活动优�
 class BuildTests(unittest.TestCase):
     def test_channels_closed_when_rc_zero_and_undo_rows_carry_the_tsv_columns(self):
         rec = ledger.build([chan()], [{"title": "关闭营销通知", "rc": 0, "sec": 2}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=2)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=2)
         self.assertEqual([i["after"] for i in rec["items"]], ["已关"])
         item = rec["items"][0]
         self.assertEqual(item["undo"], {"method": "chan_on", "row": ["com.a", "promo", "活动优惠", "A"]})
@@ -35,43 +35,43 @@ class BuildTests(unittest.TestCase):
 
     def test_tab_in_app_name_cannot_break_the_undo_tsv(self):
         rec = ledger.build([chan(appname="淘\t宝")], [{"title": "关闭营销通知", "rc": 0}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=0)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=0)
         self.assertEqual(rec["items"][0]["undo"]["row"][3], "淘 宝")
 
     def test_rc_not_zero_records_unconfirmed_not_success(self):
         rec = ledger.build([chan()], [{"title": "关闭营销通知", "rc": 1}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=0)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=0)
         self.assertEqual(rec["items"][0]["after"], "未确认")
 
     def test_suspend_task_records_each_package(self):
         task = app.Task("挂起广告组件", "run.py", ["-s", "S1", "suspend", "com.msa", "com.ad"])
         rec = ledger.build([task], [{"title": "挂起广告组件", "rc": 0}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=0)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=0)
         self.assertEqual([i["pkg"] for i in rec["items"]], ["com.msa", "com.ad"])
         self.assertEqual(rec["items"][0]["undo"], {"method": "unsuspend", "pkg": "com.msa"})
 
     def test_quickapp_task_is_not_mistaken_for_suspend(self):
         task = app.Task("关闭快应用", "run.py", ["-s", "S1", "quickapp", "off"])
         rec = ledger.build([task], [{"title": "关闭快应用", "rc": 0}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=0)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=0)
         self.assertEqual(rec["items"], [])
 
     def test_skipped_and_stopped_tasks_have_no_items(self):
         rec = ledger.build([chan()], [{"title": "关闭营销通知", "rc": None, "skipped": True}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=0)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=0)
         self.assertEqual(rec["items"], [])
         rec = ledger.build([chan()], [{"title": "关闭营销通知", "rc": None, "stopped": True}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=0)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=0)
         self.assertEqual(rec["items"], [])
 
     def test_tasks_and_batch_shape(self):
         rec = ledger.build([chan()], [{"title": "关闭营销通知", "rc": 0, "sec": 2}],
-                           serial="S1", model="M1", version="0.3.2", t0=0, elapsed=2)
+                           serial="S1", model="M1", version="0.4.5", t0=0, elapsed=2)
         self.assertEqual(rec["tasks"], [{"title": "关闭营销通知", "rc": 0, "sec": 2,
                                          "skipped": False, "stopped": False}])
         self.assertEqual(rec["serial"], "S1")
         self.assertEqual(rec["model"], "M1")
-        self.assertEqual(rec["version"], "0.3.2")
+        self.assertEqual(rec["version"], "0.4.5")
         self.assertTrue(rec["batch"])
 
 
@@ -125,6 +125,13 @@ class StoreTests(unittest.TestCase):
             self.assertEqual(store.latest()["batch"], "a")
             self.assertIsNone(store.read(Path(d, "ledgers", "20260101-1000-b.json")))
 
+    def test_non_json_files_in_the_ledger_dir_are_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = ledger.Ledger(Path(d, "ledgers"))
+            store.write({"t0": "20260101-0900", "batch": "a", "serial": "S1", "model": "M1"})
+            (Path(d, "ledgers", "undo.tsv")).write_text("com.a\tpromo\n", encoding="utf-8")
+            self.assertEqual(store.latest()["batch"], "a")   # 逐条还原的 undo.tsv 不算账本
+
     @unittest.skipUnless(os.name == "posix", "POSIX 权限")
     def test_ledger_file_is_owner_only(self):
         with tempfile.TemporaryDirectory() as d:
@@ -161,8 +168,9 @@ class GuiLedgerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             api = self.api(d)
             api.job.running = True
-            self.assertIn("error", api.ledger("S1"))
-            self.assertIn("请结束后", api.restore_items("S1", []))
+            self.assertIn("请结束后", api.ledger("S1")["error"])
+            self.assertIn("正在执行", api.restore_items("S1", []))   # 还原与执行互斥（#662）
+            api.job.running = False
 
     def test_restore_items_writes_single_row_tsv_and_unsuspends_once(self):
         with tempfile.TemporaryDirectory() as d:
@@ -207,3 +215,7 @@ class GuiLedgerTests(unittest.TestCase):
             fn = ledger.Ledger(os.path.join(d, "ledgers")).write(rec)
             self.assertEqual(oct(os.stat(os.path.dirname(fn)).st_mode)[-3:], "700")
             self.assertEqual(oct(os.stat(fn).st_mode)[-3:], "600")
+
+
+if __name__ == "__main__":
+    unittest.main()

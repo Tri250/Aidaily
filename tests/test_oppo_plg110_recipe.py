@@ -1,46 +1,34 @@
 """PLG110（OPPO Find X9 Pro）：未确认页面/控件时不点击，并保留服务类开关。"""
-import contextlib
-import io
 from pathlib import Path
 import sys
 import unittest
 from unittest.mock import Mock
-import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tool"))
+sys.path.insert(0, str(ROOT / "tests"))
 import run
+import fixtures
+from recipe_case import load, radios
 
-RECIPE = ROOT / "recipes/oppo-PLG110/recipe.py"
-
-
-def load(phone, only=None):
-    scope = {"p": phone, "ONLY": only or ["__no_steps__"]}
-    with contextlib.redirect_stdout(io.StringIO()):
-        exec(compile(RECIPE.read_text(encoding="utf-8"), str(RECIPE), "exec"), scope)
-    return scope
-
-
-def radios(show=True):
-    return ET.fromstring(f'''<hierarchy><node text="不显示轮播推荐" clickable="true"/>
-      <node><node text="显示轮播推荐"/><node class="android.widget.RadioButton"
-        checkable="true" checked="{str(show).lower()}" enabled="true" bounds="[20,30][60,70]"/></node>
-      <node><node text="不显示轮播推荐"/><node class="android.widget.RadioButton"
-        checkable="true" checked="{str(not show).lower()}" enabled="true" bounds="[200,300][240,340]"/></node>
-    </hierarchy>''')
+RECIPE = ROOT / "recipes/oppo/PLG110/PLG110.toml"
 
 
 class Plg110RecipeTests(unittest.TestCase):
     def setUp(self):
         self.p = Mock()
         self.p.changed = []
-        self.scope = load(self.p)
+        self.p.locked.return_value = False
+        self.scope = load(self.p, RECIPE)
+        self.read_switches = Mock()
+        fixtures.patch_surface(self, "read_switches",
+                               lambda p, rt, *a, **k: self.read_switches(*a, **k))
 
     def states(self, before, after):
-        self.scope["read_switches"] = Mock(side_effect=[before, after])
+        self.read_switches = Mock(side_effect=[before, after])
 
     def close(self, names, **kwargs):
-        return self.scope["close_named"](names, "测试设置", "test/Settings", "测试设置", **kwargs)
+        return self.scope["close_named_expect"](names, "测试设置", "test/Settings", "测试设置", **kwargs)
 
     def test_model_uses_its_own_versioned_recipe(self):
         path, reference = run.recipe_for("PLG110", "OPPO")
@@ -50,7 +38,7 @@ class Plg110RecipeTests(unittest.TestCase):
         self.assertEqual(len(run.recipe_meta(path)["steps"]), 9)
 
     def test_missing_target_prevents_all_switch_changes(self):
-        self.scope["read_switches"] = Mock(return_value={"应用安全": True})
+        self.read_switches = Mock(return_value={"应用安全": True})
         with self.assertRaisesRegex(RuntimeError, "未识别全部目标"):
             self.close(["个性化推荐"])
         self.p.off.assert_not_called()

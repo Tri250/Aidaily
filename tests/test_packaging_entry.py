@@ -4,14 +4,22 @@
 只有真打包才暴露——而 `build-windows.yml` 不守 PR（#391）。这里只读文件与语法树，不跑打包。
 """
 import ast
+import io
 import re
 import subprocess
 import sys
+import tempfile
+import types
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+
+from fixtures import RESOLVE_ERROR      # noqa: E402  （跑单个文件时 PYTHONPATH=tests）
+from gui import app, launch             # noqa: E402  （ROOT 要先上 sys.path）
 
 
 def spec_entry():
@@ -82,7 +90,7 @@ class PackagingEntryTests(unittest.TestCase):
         （删掉时进程以 0 退出、什么都不打印），以及入口模块在无父包时的 import 兜底。
         """
         r = subprocess.run([sys.executable, *argv, "--cli", "run.py", "--help"], cwd=ROOT,
-                           capture_output=True, text=True, encoding="utf-8", timeout=180)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
         self.assertEqual(r.returncode, 0, f"{' '.join(argv)} 退出码 {r.returncode}：{r.stderr[-800:]}")
         self.assertIn("tool/run.py", r.stdout, f"{' '.join(argv)} 没有转发到 tool/run.py")
 
@@ -94,6 +102,128 @@ class PackagingEntryTests(unittest.TestCase):
 
     def test_launch_script_entry_forwards_cli(self):
         self.assert_entry_forwards_cli("gui/launch.py")
+
+
+CLI_EXE = "/opt/AndroidAdCleaner/aac-cli.exe"
+WINDOW_EXE = "/opt/AndroidAdCleaner/AndroidAdCleaner.exe"
+PYTHON_EXE = "/usr/local/bin/python3.12"
+
+
+def launch_once(argv, executable, start_error=None):
+    """跑一次入口：返回（退出码, stdout, stderr, 假 webview, 转发到的 cli_main, 未接住的异常）。
+
+    `start_error` 让假 webview 在 `start()` 时抛出，模拟打包件起不来；此时 `main()` 会把异常
+    抛回来（`--smoke-gui` 打完诊断行就 re-raise）。
+    """
+    webview = types.SimpleNamespace(create_window=Mock(return_value=MagicMock()), start=Mock(side_effect=start_error))
+    out, err = io.StringIO(), io.StringIO()
+    code = crash = None
+    with tempfile.TemporaryDirectory() as directory, \
+         patch.dict(sys.modules, {"webview": webview}), \
+         patch.object(sys, "argv", ["launch.py", *argv]), \
+         patch.object(sys, "executable", executable), \
+         patch.object(app, "data_dir", return_value=directory), \
+         patch.object(app, "find_adb", return_value=None), \
+         patch.object(app, "cli_main") as cli_main, \
+         redirect_stdout(out), redirect_stderr(err):
+        try:
+            launch.main()
+        except SystemExit as stop:
+            code = stop.code
+        except Exception as error:      # 启动失败被 re-raise，交给调用方断言
+            crash = error
+    return code, out.getvalue(), err.getvalue(), webview, cli_main, crash
+
+
+class CliProgramDispatchTests(unittest.TestCase):
+    """#573：`aac-cli.exe --help` 以前进了窗口分支，命令行零输出、进程挂住。
+
+    两个 exe 共用 `gui/launch.py`，可执行文件基名是唯一的区别；这里用假的 webview 与假的可执行
+    文件名驱动 `main()`，不装窗口库、不连手机。
+    """
+
+    def assert_usage(self, text):
+        for form in ("aac-cli --cli run.py --help",
+                     "aac-cli --cli run.py devices",
+                     "aac-cli --cli run.py -s <序列号> check"):
+            self.assertIn(form, text, f"用法说明里少了这一种调用：{form}")
+
+    def test_cli_program_help_prints_usage_and_exits_zero(self):
+        for flag in ("--help", "-h"):
+            with self.subTest(flag=flag):
+                code, out, err, webview, _, _ = launch_once([flag], CLI_EXE)
+                self.assertEqual(code, 0, err)
+                self.assert_usage(out)
+                self.assertEqual(err, "")
+                webview.create_window.assert_not_called()
+                webview.start.assert_not_called()
+
+    def test_cli_program_without_prefix_prints_usage_to_stderr_and_fails(self):
+        for argv in ([], ["devices"], ["-s", "ABC123", "check"]):
+            with self.subTest(argv=argv):
+                code, out, err, webview, _, _ = launch_once(argv, CLI_EXE)
+                self.assertTrue(code, f"{argv} 应当以非零退出码结束，实际 {code}")
+                self.assert_usage(err)
+                self.assertEqual(out, "")
+                webview.create_window.assert_not_called()
+                webview.start.assert_not_called()
+
+    def test_cli_program_still_forwards_with_the_prefix(self):
+        code, out, err, webview, cli_main, _ = launch_once(["--cli", "run.py", "--help"], CLI_EXE)
+        self.assertIsNone(code, err)
+        cli_main.assert_called_once_with()
+        webview.create_window.assert_not_called()
+
+    def test_the_packaging_smoke_flags_still_open_the_window(self):
+        """`gui/smoke_test.py` 用 `aac-cli.exe --smoke-gui` 起隐藏窗口做打包冒烟，
+        那一步在 `build-windows.yml` 里挡着发版产物；这两个开关不能变成用法错。"""
+        for flag in ("--smoke-gui", "--debug"):
+            with self.subTest(flag=flag):
+                self.assertEqual(launch.dispatch([flag], CLI_EXE), "window")
+                # 退出码由冒烟结论决定，这里断言的是「进了窗口分支、没打用法」。
+                _, out, err, webview, _, _ = launch_once([flag], CLI_EXE)
+                self.assertEqual(out, "")
+                self.assertNotIn("aac-cli --cli run.py", err)
+                webview.create_window.assert_called_once()
+
+    def test_window_program_without_arguments_still_opens_the_window(self):
+        code, _, err, webview, cli_main, _ = launch_once([], WINDOW_EXE)
+        self.assertIsNone(code, err)
+        cli_main.assert_not_called()
+        webview.create_window.assert_called_once()
+        webview.start.assert_called_once()
+
+    def test_source_entry_keeps_the_interpreter_behaviour(self):
+        """以解释器运行时没有两个 exe 的区别：只有 `--cli` 才转发，其它照旧起窗口。"""
+        code, out, err, webview, cli_main, _ = launch_once(["--cli", "run.py", "--help"], PYTHON_EXE)
+        self.assertIsNone(code, err)
+        self.assertEqual(out, "")
+        cli_main.assert_called_once_with()
+
+        code, out, err, webview, cli_main, _ = launch_once(["--help"], PYTHON_EXE)
+        self.assertIsNone(code, err)
+        self.assertEqual(out, "")
+        webview.create_window.assert_called_once()
+
+
+class SmokeStartupLineTests(unittest.TestCase):
+    """#597：启动异常时 `--smoke-gui` 打的那一行要带上归因，远程诊断才分得清是哪一类失败。
+
+    打包件起不来时用户只能贴这一行；归因漏传给 `describe()` 时这里会红。
+    """
+
+    def smoke_line(self, error):
+        with patch.object(app, "IS_WIN", True):
+            _, out, _, _, _, crash = launch_once(["--smoke-gui"], CLI_EXE, start_error=error)
+        self.assertIs(crash, error)
+        self.assertIn("startup: ", out)
+        return out
+
+    def test_line_names_the_load_rejection(self):
+        self.assertIn("load=unresolved", self.smoke_line(RuntimeError(RESOLVE_ERROR)))
+
+    def test_line_stays_off_the_load_branch_for_other_errors(self):
+        self.assertIn("load=no", self.smoke_line(RuntimeError("WebView2 runtime not found")))
 
 
 if __name__ == "__main__":

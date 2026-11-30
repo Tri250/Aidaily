@@ -1,0 +1,60 @@
+# ruff 的规则集只在这里定义；目标路径属于命令，写在 CI 与文档里的那条命令上。
+[tool.ruff]
+# 仓库根另有一个独立 git 仓（.private），本地全量 lint 不该扫进去。
+extend-exclude = [".private"]
+
+[tool.ruff.lint]
+# F：未定义名 / 未使用导入；E9：语法错误；B：bugbear 的「形状」类错误（闭包捕获循环变量、
+# zip 缺 strict、盲断异常等）。不加格式与行长规则。
+select = ["F", "E9", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+# 机型脚本的 F401 是假阳性（#1247）：注入面按名字从执行作用域取用，`import time` /
+# `import adb_link` 删掉运行时就 KeyError；`if TYPE_CHECKING:` 块里的 import 只给静态检查看。
+# 整类关在这里，别在每个文件里撒 `# noqa`。
+"recipes/**/*.py" = ["F401"]
+
+# 类型检查只接窄口径：`tool/` 走不带参数的那条 mypy；机型脚本由 `devtools/typecheck_recipes.py`
+# 逐份跑（42 份例外 `.py` 随型号脚本取名，整套扫会报非法模块名，理由在那个脚本的 docstring 里）。
+[tool.mypy]
+# 扫描范围属于配置：`gui/` 有自己的平台分支与假对象；`recipes/` 不走 `files`，
+# 由 `typecheck_recipes.py` 逐份喂给同一个宽松档。
+files = ["tool"]
+# 与 `.python-version`、跑 unittest 的 Linux job 同版。
+python_version = "3.13"
+# 宽松档：函数体里的表达式照查，但不要求给每个函数补注解。
+check_untyped_defs = true
+# 空列表 / 空字典补注解（var-annotated）是宽松档本身的一部分：它只报「请给空列表补类型」，
+# 不掩盖别的错误。其余错误的压制一律不做。
+disable_error_code = ["var-annotated"]
+
+# 这十二个模块不碰设备、不碰手机界面、不依赖假对象，注解可以一路追到调用方；
+# 严格档给它们，其余引擎目录保持宽松档（沿用 #997 的判据，#1209）。`tool/` 没有 `__init__.py`，
+# 模块名就是文件名，不是 `tool.<名字>`。
+#
+# 不写 `strict = true`：实测 mypy 1.18.2 在 overrides 里把它当全局设置（全仓一起变严格），
+# per-module 只认逐项 flag。`warn_redundant_casts` 不是 per-module 可写项，
+# `warn_unused_configs` 只对全局有意义，两项只能留在缺省。
+# `recipe_steps` 已从严格档移除（#1268）：它不再是纯逻辑段体表，而是直接下发设备动作的库实现，
+# 与 `recipe_nav` / `recipe_strategies` 同类，按宽松档检查。
+[[tool.mypy.overrides]]
+module = ["polarity", "channel_policy", "host", "events", "recipe_meta", "recipe_source",
+          "reader", "plan", "summary", "coverage_note", "recipe_pick", "diagnostics"]
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+disallow_untyped_calls = true
+disallow_untyped_decorators = true
+disallow_any_generics = true
+disallow_subclassing_any = true
+warn_return_any = true
+no_implicit_optional = true
+warn_unused_ignores = true
+no_implicit_reexport = true
+strict_equality = true
+extra_checks = true
+
+# 两个运行时依赖没有 py.typed、也没出 stub 包；按「解析不到」处理，
+# 不把它们的 Any 算进我们自己的检查面。
+[[tool.mypy.overrides]]
+module = ["adbutils", "adbutils.*", "uiautomator2", "uiautomator2.*"]
+ignore_missing_imports = true

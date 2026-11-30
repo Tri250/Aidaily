@@ -3,15 +3,15 @@
 #   gui/build_mac.sh                      Apple 芯片版，不签名（自己测）
 #   ARCH=x86_64 gui/build_mac.sh          Intel 版（在 Apple 芯片的 Mac 上要装 Rosetta）
 #   SIGN_ID="Developer ID Application: 名字 (TEAMID)" NOTARY_PROFILE=钥匙串公证配置名 gui/build_mac.sh
-# 产物：gui/dist/<架构>/安卓去广告.app、gui/dist/AndroidAdCleaner-<版本>-mac-<arm64|intel>.dmg
+# 产物：gui/dist/<架构>/肉呆去广告.app、gui/dist/AndroidAdCleaner-<版本>-mac-<arm64|intel>.dmg
 set -eo pipefail
 cd "${0:A:h}/.."
 ARCH=${ARCH:-arm64}
-NAME="安卓去广告"
+NAME="肉呆去广告"
 if [ "$ARCH" = "x86_64" ]; then
-  VENV=gui/.venv-x86; RUN=(arch -x86_64); TAG=intel; PYVER=cpython-3.12-macos-x86_64
+  VENV=gui/.venv-x86; RUN=(arch -x86_64); TAG=intel; PYVER=cpython-3.12-macos-x86_64; HDC_PLATFORM=mac-x64
 else
-  VENV=gui/.venv; RUN=(); TAG=arm64; PYVER=cpython-3.12-macos-aarch64
+  VENV=gui/.venv; RUN=(); TAG=arm64; PYVER=cpython-3.12-macos-aarch64; HDC_PLATFORM=mac-arm64
 fi
 if [ ! -x $VENV/bin/python ]; then
   # 只用 uv 自带的 Python（最低 macOS 11）。Homebrew 的 Python 按本机系统编译，0.2.0–0.2.3 的 Intel 包因此要求 macOS 26（#103）。
@@ -26,13 +26,17 @@ VER=$($PY -c "import re;print(re.search(r'VERSION = \"([^\"]+)\"', open('gui/app
 OUT=gui/dist/$ARCH
 rm -rf gui/build/$ARCH $OUT; mkdir -p gui/build
 DATA="$PWD/gui/build/$ARCH/data"
-$PY gui/bundle_data.py "$DATA"
+# HDC 不入库：先按平台取到缓存并复制进 vendor，再让 bundle_data 收进打包资源（#898）
+# stage 要 hdc_fetch.PLATFORMS 的键（mac-arm64 / mac-x64），不是机器架构名（#1050）
+$PY gui/hdc_fetch.py stage "$PWD" "$HDC_PLATFORM"
+$PY gui/bundle_data.py "$DATA" "$ARCH"
 $RUN $PY -m PyInstaller --noconfirm --windowed --name "$NAME" \
   --distpath $OUT --workpath gui/build/$ARCH --specpath gui/build/$ARCH \
-  --osx-bundle-identifier com.tri250.androidadcleaner \
+  --osx-bundle-identifier com.rddmwmddr.androidadcleaner \
   --icon "$PWD/gui/icon.icns" \
-  --add-data "$DATA/tool:tool" --add-data "$DATA/recipes:recipes" \
+  --add-data "$DATA/tool:tool" --add-data "$DATA/recipe_lib:recipe_lib" --add-data "$DATA/recipes:recipes" \
   --add-data "$DATA/images:images" --add-data "$DATA/gui/web:gui/web" \
+  --add-data "$DATA/harmony:harmony" \
   --collect-all uiautomator2 --collect-all adbutils \
   --hidden-import uiautomator2 --hidden-import adbutils --hidden-import PIL --hidden-import fcntl \
   gui/launch.py >/dev/null 2>gui/build/pyinstaller-$ARCH.log
@@ -48,6 +52,9 @@ if [ -n "$NEWER" ]; then echo "以下文件要求高于 macOS 11：\n$NEWER" >&2
 echo "架构：$(file "$APP/Contents/MacOS/$NAME" | sed 's/.*: //')"
 
 if [ -n "$SIGN_ID" ]; then
+  for f in "$APP"/Contents/Resources/harmony/desktop/vendor/*/*; do
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$f"
+  done
   codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP"
   if [ "$ARCH" = "x86_64" ]; then
     # PyObjC/libffi 的 Intel 回调桩需要此权限；只签主程序，不给所有嵌套库放宽权限。

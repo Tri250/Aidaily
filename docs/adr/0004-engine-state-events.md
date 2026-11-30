@@ -4,7 +4,7 @@
 
 生产端比消费端还散：`tool/fast.py:51` 与 `:54`（暂停点的人话）、`:301` 锁屏等待、`tool/run.py:211`（同一句锁屏文案的第二个写处）、`tool/run.py:87` 把 `DeviceLost` 的 `HINT`（`tool/adb_link.py:20`）经 `sys.exit` 打到 stderr、`tool/fast.py:98` 的 `RuntimeError("UIAUTOMATION_BUSY：…")`、`tool/ui_session.py:48` 的 `DeviceBusyError`。同一个「读屏被占用」有三种写法，客户端只能三个串都试。
 
-后果已经出现：改一句文案会静默破坏暂停、提示音和跳过逻辑，编译期和测试都看不出来；词表渗进了测试面——`tests/test_reports_1029.py:213-215` 与 `tests/test_reports_026.py:443-446` 直接把中文串当输入喂给 `_log`。同一片里还有一处不靠文本的私人约定：`gui/app.py:630` 用 argv 形状猜「这一步要不要用读屏」（`len(args) > 2 and args[2] == "recipe"`），`:591` / `:638-646` 用 `@channels` 字符串当哨兵。
+后果已经出现：改一句文案会静默破坏暂停、提示音和跳过逻辑，编译期和测试都看不出来；词表渗进了测试面——`tests/test_reports_1029.py:213-215`（现 `tests/test_tap_notice_regressions.py`）与 `tests/test_reports_026.py:443-446`（现 `tests/test_layout_and_verdict_regressions.py`）直接把中文串当输入喂给 `_log`。同一片里还有一处不靠文本的私人约定：`gui/app.py:630` 用 argv 形状猜「这一步要不要用读屏」（`len(args) > 2 and args[2] == "recipe"`），`:591` / `:638-646` 用 `@channels` 字符串当哨兵。
 
 硬约束有四条：CLI 与上报日志的人话文本逐字不变；打包版 `--cli`、Windows `_fix_stdio`、`bufsize=1` 下事件行必须可靠可解析；遵守 ADR-0003（客户端 import 无副作用、依赖注入）；本轮只覆盖已被嗅探的这一片，不顺手重写全部输出。
 
@@ -24,13 +24,13 @@
 |---|---|---|
 | `paused` | `fast.pause_point()` 开始等待 | 引擎停在暂停点，等人操作手机 |
 | `resumed` | `fast.pause_point()` 放行 | 暂停点放行 |
-| `locked` | `fast.Phone.wait_unlocked()` 与 `run.wait_unlocked()` 开始等解锁——两处各有一份实现，都要发 | 手机锁着，等机主解锁 |
+| `locked` | `tool/wait.py` 的 `wait_unlocked()`——`run.wait_unlocked()` 与 `Phone.wait_unlocked()` 两个壳都调它（2026-11-07 修订，原为两处各一份实现，见文末增补） | 手机锁着，等机主解锁 |
 | `ui_busy` | `fast.Phone.__init__`（读屏服务已被注册）与 `ui_session.DeviceLock`（本机另一个任务占着）两个抛出处 | 读屏服务被占用，这一步没法点 |
 | `link_lost` | `DeviceLost` 的构造处（`adb_link.lost()` / `check_alive()` / `lost_from()`） | adb 连接已确认断开 |
 
 不含步骤开始/结束，也不含退出码：步骤边界是客户端自己排的，退出码是它 `p.wait()` 的返回值，加进协议等于把可推导的信息再固化一份；退出码语义是候选 2（`run.py` handler 表）的主题。
 
-**发送点跟着语义走，不跟着退出路径走。** `locked` 有两处实现（`run.wait_unlocked` 与 `Phone.wait_unlocked`，两份几乎重复的代码，本轮不合并），两处都要发；`ui_busy` 同样有两个抛出处。`link_lost` 则是三条退出路径（`run.py` 的 `adb_shell`、`chan_fast.py` 的 `main`）共用一个发送点——收在 `DeviceLost` 的构造上，构造即代表已确认断线，谁把它转成退出码都不影响事件。`AAC_EVENTS` 未设时不发，测试里构造 `DeviceLost` 也不会多出一行。
+**发送点跟着语义走，不跟着退出路径走。** `locked` 有两处实现（`run.wait_unlocked` 与 `Phone.wait_unlocked`，两份几乎重复的代码，本轮不合并），两处都要发（2026-11-07 修订：两份已合并进 `wait.wait_unlocked`，事件仍只发一条，见文末增补）；`ui_busy` 同样有两个抛出处。`link_lost` 则是三条退出路径（`run.py` 的 `adb_shell`、`chan_fast.py` 的 `main`）共用一个发送点——收在 `DeviceLost` 的构造上，构造即代表已确认断线，谁把它转成退出码都不影响事件。`AAC_EVENTS` 未设时不发，测试里构造 `DeviceLost` 也不会多出一行。
 
 **客户端把「这一步发生过什么」记成事件集合，不再查文本。**
 
@@ -56,8 +56,31 @@
 - **行为变化一**：`adb_link.REPEAT`（「手机和电脑的 adb 连接已断开，本段跳过…」）也会发 `link_lost`。今天它不含「断开了」，不触发抑制；改成事件后，同一任务里后续步骤会被跳过。REPEAT 本就代表「已确认断线」，今天漏判是文案差异造成的 bug。
 - **行为变化二**：`UIAUTOMATION_BUSY` 这类串出现在与读屏占用无关的报错里时，不再误判为占用——事件只在真正抛出的地方发。
 - **行为变化三**：在步骤边界暂停期间点「停止」，客户端把 `paused` 复位；旧实现要等下一行「▶ 继续执行」才复位，停止后 `poll()` 会一直报「已暂停」。
-- 事件不进 `lines`，所以上报日志、诊断文本、`last-error.txt` 的人话逐字不变。它也不进步骤摘要用的 `tail`：前端 `summarize()` 在认不出模式时会直接显示 tail 最后一行。
+- 事件不进 `lines`，所以上报日志、诊断文本、`last-error.txt` 的人话逐字不变。它也不进步骤摘要用的 `tail`：摘要函数（`tool/summary.py`，两个宿主共用，#1189）在认不出模式时会直接显示 tail 最后一行。
 - `tool/events.py` 是词表唯一定义（纯 stdlib，import 期不读环境、不建目录）：`emit(kind)` / `is_event(line)` / `parse(line)`。引擎侧裸 `import events`，客户端用既有的 `_tool("events")` 惰性取。`bundle_data` 按 `tool/*.py` 收，打包清单不用改。
 - 测试面：两处喂中文串的用例改为喂事件行；「人话不变」用两个守卫——五个发送点各设 / 不设 `AAC_EVENTS` 跑一遍，去掉事件行后逐字对拍（`DeviceLost` 与两处占用比的是异常文案）；三条打印行（暂停、继续、锁屏）另写字面量断言，两条异常文案由既有用例盯着短语。
 - 没有 Windows、没有打包环境、没有真机：`--cli` 与 `_fix_stdio` 这条依据是「`print(flush=True)` 一行一次」加上已有的 `line_buffering` / `write_through` / `PYTHONUNBUFFERED=1`，**未在打包件上验证**；验证范围是本机单测。
 - CHANGELOG 的「未发布」一条加在实现那一笔，本 ADR 只落决策。
+
+## 增补：`locked` 的发送点合并（#709）
+
+**2026-11-07 起**，上面「两处各有一份实现」不再成立：文案、轮询间隔（1 秒）、解锁后站稳时间（0.8 秒）、默认预算（90 秒）与 `events.emit("locked")` 全收进 `tool/wait.py` 的 `wait_unlocked(locked, wake, timeout=90)`。`run.wait_unlocked(serial)` 与 `fast.Phone.wait_unlocked()` 只剩一层壳，各自只交出「现在锁没锁着」与「怎么亮屏」两件机制，`chan_fast` 传 `timeout=60` 的预算照旧。
+
+事件语义不变：只在真锁着时发一条——亮屏后就是解锁状态的那次等零条，一直不解锁也只一条。人话与节奏由同一处定义，两处调用点的输出逐字未变。
+
+## 增补：`failed_steps`，第一个带载荷的 kind（#638）
+
+**2026-11-07 起**，上面「词汇表只有五个 kind」与「payload 只有 `kind`」两句都不再成立。`KINDS` 现在有六个，
+`emit(kind, **data)` 把载荷放进同一行 JSON：`#aac:event {"kind": "failed_steps", "steps": ["商店", "浏览器"]}`。
+没有载荷时那一行与改动前逐字相同（`test_no_payload_keeps_the_line_byte_for_byte`）。
+词表本身冻结在 `tests/test_events.py` 的 `FROZEN_KINDS` 里，删词会红。
+
+| kind | 发送点 | 含义 |
+|---|---|---|
+| `failed_steps` | `fast.py` 的 run 分支，`if g.get("FAILED_STEPS")` 那一支 | 本次跑完仍未做成的段名，与紧邻的人话 `未完成步骤：…` 同一份数据 |
+
+客户端取值走新增的 `events.parse_data(line)`（整份字典，kind 不在词表里或解析不出来返回 `None`）；
+`parse(line)` 改为它的薄封装，行为不变。`Dispatcher._event()` 因此接字典而不是 kind，多一个分支把段名记进
+`Job.failed_steps`，这一步结束时写进结果行的 `failed_steps`（`retry_plan()` 用它只重跑那几段，ADR-0026）。
+
+事件仍然不进日志、不进上报、不进 `tail`；`failed_steps` 也不改变这一步的结局——结局仍是退出码。

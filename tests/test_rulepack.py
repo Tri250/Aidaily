@@ -1,11 +1,13 @@
-"""规则包底座（ADR-0015）：白名单校验、清单完整性、版本匹配、脚本元数据迁移。"""
+"""规则包底座（ADR-0047）：白名单校验、清单完整性、版本匹配、页面树元数据迁移。"""
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tool"))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tool"))
+sys.path.insert(0, str(ROOT / "devtools"))
 
 import rulepack
 from fixtures import load_tool
@@ -19,7 +21,7 @@ def good_pack(**over):
         "models": ["PJD110"],
         "build_patterns": ["AP3A.240905.015"],
         "segments": [{"name": "浏览器", "kind": "recorded", "safe_mode": "unverified"}],
-        "evidence": {"recipe": "recipes/oppo-pjd110/recipe.py"},
+        "evidence": {"recipe": "recipes/oppo/PJD110/PJD110.toml"},
     }
     pack.update(over)
     return pack
@@ -137,7 +139,7 @@ class MatchTests(unittest.TestCase):
 
 
 class MigrateTests(unittest.TestCase):
-    """全部机型脚本的元数据都能迁出成合法草案（2.0.0-alpha 的交付口径）。"""
+    """全部页面树机型脚本（catalog TOML）的元数据都能迁出成合法草案。"""
 
     @classmethod
     def setUpClass(cls):
@@ -150,7 +152,7 @@ class MigrateTests(unittest.TestCase):
         cls.written, cls.problems = rulepack_migrate.migrate(cls.root / "recipes", cls.out)
 
     def test_every_recipe_produces_a_valid_draft(self):
-        recipes = sorted((self.root / "recipes").glob("*/recipe.py"))
+        recipes = sorted((self.root / "recipes").glob("*/*/*.toml"))
         self.assertGreater(len(recipes), 30)
         self.assertEqual(self.written, len(recipes))
         names = sorted(p.name for p in self.out.glob("*.json"))
@@ -159,6 +161,16 @@ class MigrateTests(unittest.TestCase):
             pack = rulepack.load(self.out / name)     # 不抛即合法
             self.assertTrue(pack["models"])
             self.assertEqual(pack["schema_version"], 1)
+
+    def test_drafts_carry_the_page_tree_segments(self):
+        import tomllib
+        source = self.root / "recipes" / "honor" / "PNM-AN10" / "PNM-AN10.toml"
+        with open(source, "rb") as f:
+            tree = tomllib.load(f)
+        pack = rulepack.load(self.out / "honor_pnm-an10.json")
+        self.assertEqual([s["name"] for s in pack["segments"]],
+                         [s["name"] for s in tree.get("segment", [])])
+        self.assertEqual(pack["models"], tree.get("models") or [tree.get("model")])
 
     def test_drafts_are_marked_unverified(self):
         for fn in self.out.glob("*.json"):

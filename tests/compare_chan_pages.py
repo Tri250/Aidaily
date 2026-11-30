@@ -1,9 +1,13 @@
 """改「认渠道页」时的对拍：同一份页面样本喂给两份 `tool/`，比较认页、进页与编排这三层。
 
 样本取本仓库 `tests/` 里所有 `<hierarchy>` 字面量；基线取改动前的干净副本（钉改前那个提交，
-不用会前进的 `origin/main`）：
+不用会前进的 `origin/main`）。驱动自己拉临时 worktree、跑完删掉：
 
-    git archive e1a8001 | tar -x -C /tmp/aac-baseline
+    python tests/compare_chan_pages.py --baseline <改动前的提交>
+
+也可以手工备好一份 worktree，把它的 tool 目录传进来（老写法，行为不变）：
+
+    git worktree add /tmp/aac-baseline <改动前的提交>
     python tests/compare_chan_pages.py /tmp/aac-baseline/tool
 
 比四件事：
@@ -15,7 +19,7 @@
   `toggle()` —— 九类编排场景 × 两种屏尺寸：直达 / 应用通知页 / 内联 / 同名放弃 / 截断 ID / vivo
     六条路线，加锁屏 / 读屏报错 / 断线三条失败路径。比结局与文案、发出哪些 `am start`、
     点在哪、滑了几下。页面坐标按屏宽高取比例，720 那一边才走得到同一条分支。
-    `p.focus()` 的调用次数允许减少、不允许增加；dumpsys 走 `p.reader.shell`，已在 `shells` 里逐条比对。
+    `p.focus()` 的调用次数允许减少、不允许增加；dumpsys 走 `conn.reader.shell`，已在 `shells` 里逐条比对。
 
 结论不只看「相等」：驱动同时打印守卫数字（旧实现认出开关的组数、认得顶栏标题的组数、
 进页真的点了行的组数，以及编排层每条分支各自走到几次），任一项为 0 就以非零退出——
@@ -26,11 +30,17 @@ import json
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 TESTS = Path(__file__).resolve().parent
 ROOT = TESTS.parent
+# Windows 控制台与管道默认不是 UTF-8：这个驱动打印中文诊断，与兄弟驱动走同一个出口
+sys.path.insert(0, str(ROOT / "tool"))
+from stdio import use_utf8_console  # noqa: E402
+
+use_utf8_console()
 SIZES = ((1080, 2340), (720, 1600))
 FOCI = (
     "com.android.systemui/com.vivo.systemui.statusbar.notification.settings.channels.NotificationSettingsActivity",
@@ -133,16 +143,23 @@ def probe(tool):
     from fixtures import all_pages, phone_stub
 
     def stub(xml, size, focus):
-        p = phone_stub("probe", d=Mock())
+        p = phone_stub("probe", reader=Mock())
         p.W, p.H = size
-        p.focus = Mock(return_value=focus)
+
+        def observe(name, value):
+            # 观测与锁屏的桩落在基座上；拆分前那棵树里门面自己就是它（对拍要喂两种树）
+            setattr(getattr(p, "screen", p), name, value)
+
+        observe("focus", Mock(return_value=focus))
         root = ET.fromstring(xml)
-        p.tree = Mock(return_value=root)
-        p.locked = Mock(return_value=False)
-        p.sig = Mock(return_value="")
-        p.settle = Mock(return_value=True)
+        observe("tree", Mock(return_value=root))
+        observe("sig", Mock(return_value=""))
+        observe("settle", Mock(return_value=True))
+        getattr(p, "conn", p).locked = Mock(return_value=False)
         p.scroll, p.scroll_more = Mock(), Mock(return_value=False)
         p.click = Mock()
+        # 到达决策走 `apply()`，落在观测基座的动作原语上；旧塔里门面自己就是基座
+        p.screen.scroll, p.screen.click = p.scroll, p.click
         return p
 
     out = {}
@@ -199,20 +216,22 @@ def probe(tool):
             }
             parse = faults.get(fault, Mock(side_effect=healthy))
 
-            p = phone_stub("probe", d=Mock())
+            p = phone_stub("probe")
             p.W, p.H = size
-            p.vivo_seen = vivo
-            p.focus = Mock(return_value=focus)
-            p.tree = tree
+            screen, conn = getattr(p, "screen", p), getattr(p, "conn", p)   # 拆分后的基座；拆分前门面自己就是它们
+            getattr(p, "channel_session", p).vivo_seen = vivo               # 渠道会话：新树在协作者上（#1479）
+            screen.focus = Mock(return_value=focus)
+            screen.tree = tree
             p.click = Mock(side_effect=click)
-            p.locked = Mock(return_value=fault == "locked")
+            conn.locked = Mock(return_value=fault == "locked")
             ticks = iter(range(10 ** 6))
-            p.sig = Mock(side_effect=lambda: str(next(ticks)))
-            p.settle = Mock(return_value=True)
+            screen.sig = Mock(side_effect=lambda: str(next(ticks)))  # noqa: B023 - 每轮新建 ticks，Mock 同步调用
+            screen.settle = Mock(return_value=True)
             p.scroll, p.scroll_more = Mock(), Mock(return_value=False)
+            screen.scroll, screen.click = p.scroll, p.click      # 同上：改后经基座执行
             p.confirm = Mock()
-            p.reader = Mock()
-            p.reader.shell.return_value = Mock(output="")
+            conn.reader = Mock()
+            conn.reader.shell.return_value = Mock(output="")
             with patch.object(chan, "parse", parse):
                 try:
                     outcome = chan.toggle(p, PK, cid, False, NAME)
@@ -222,26 +241,42 @@ def probe(tool):
             key = f"toggle|{label}|{size[0]}x{size[1]}"
             out[key] = {
                 "outcome": got,
-                "shells": [str(a) for a in p.reader.shell.call_args_list],
+                "shells": [str(a) for a in conn.reader.shell.call_args_list],
                 "clicks": [list(c.args) for c in p.click.call_args_list],
                 "skips": [list(c.args) for c in p.scroll.call_args_list],
-                "focus": p.focus.call_count,      # 只打印：调用次数不是对外契约
+                "focus": screen.focus.call_count,        # 只打印：调用次数不是对外契约
             }
     return out
 
 
 def run(tool):
     return json.loads(subprocess.run([sys.executable, __file__, str(tool), "--dump"],
-                                     capture_output=True, text=True, check=True).stdout)
+                                     capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout)
+
+
+@contextmanager
+def baseline_tool_dir(sha):
+    """把 <sha> 解到临时 worktree，交出它的 tool/；退出时删掉 worktree 与临时目录。"""
+    import fixtures
+    with fixtures.baseline_worktree(sha, TESTS.parent) as tree:
+        yield tree / "tool"
 
 
 def main(argv):
     if len(argv) == 2 and argv[1] == "--dump":
         json.dump(probe(argv[0]), sys.stdout, ensure_ascii=False)
         return 0
+    if len(argv) == 2 and argv[0] == "--baseline":
+        with baseline_tool_dir(argv[1]) as tool_dir:
+            return compare(tool_dir)
     if len(argv) != 1:
-        raise SystemExit("用法：python tests/compare_chan_pages.py <改动前的 tool 目录>")
-    old, new = run(Path(argv[0]).resolve()), run(ROOT / "tool")
+        raise SystemExit("用法：python tests/compare_chan_pages.py <改动前的 tool 目录>\n"
+                         "      python tests/compare_chan_pages.py --baseline <改动前的提交>")
+    return compare(Path(argv[0]).resolve())
+
+
+def compare(old_tool):
+    old, new = run(old_tool), run(ROOT / "tool")
     assert old.keys() == new.keys(), "两边样本集不同"
     clicks = [v for k, v in old.items() if k.startswith("via|")]
     hits = sum(1 for k, v in old.items() if k.startswith("switch|") and v[0] != "None" and not v[0].startswith("EXC:"))
@@ -272,7 +307,7 @@ def main(argv):
     print("编排层分支各组走到 " + "、".join(f"{label} {count}" for label, count in reached.items()))
     print(f"top_title 不同 {len(diff) - len(switch) - len(via) - len(toggled)} 组，"
           f"channel_switch 不同 {len(switch)} 组，via_app_page 不同 {len(via)} 组，toggle 不同 {len(toggled)} 组")
-    print(f"p.focus() 调用次数有变化 {len(focus)} 组（允许减少，不允许增加；dumpsys 走 p.reader.shell，已在 shells 里逐条比对）"
+    print(f"p.focus() 调用次数有变化 {len(focus)} 组（允许减少，不允许增加；dumpsys 走 conn.reader.shell，已在 shells 里逐条比对）"
           + ("：" + "，".join(f"{k} {old[k]['focus']}→{new[k]['focus']}" for k in focus[:6]) if focus else ""))
     if focus_up:
         raise SystemExit("p.focus() 调用次数增加了：" + "、".join(focus_up[:6]))

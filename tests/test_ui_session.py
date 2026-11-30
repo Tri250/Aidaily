@@ -9,16 +9,16 @@ import sys
 import tempfile
 import threading
 import unittest
-import time
 import uuid
 from unittest.mock import Mock, patch
 
-from fixtures import FakeProc, FakeRunner, job_stub
+from fixtures import Clock, FakeProc, FakeRunner, job_stub
 from gui import app
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tool"))
 import fast
+from phone import connection as phone_connection
 import run
 import ui_session as session
 
@@ -29,15 +29,16 @@ class LockTests(unittest.TestCase):
         source = "from ui_session import DeviceLock; import sys; lock=DeviceLock(sys.argv[1]); print('locked',flush=True); sys.stdin.read()"
         env = dict(os.environ, PYTHONPATH=str(ROOT / "tool"))
         child = subprocess.Popen([sys.executable, "-u", "-c", source, serial], stdin=subprocess.PIPE,
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace", env=env)
         try:
             self.assertEqual(child.stdout.readline().strip(), "locked")
             with self.assertRaises(session.DeviceBusyError):
                 session.DeviceLock(serial, wait=0)
-            started = time.time()
-            with self.assertRaises(session.DeviceBusyError):
-                session.DeviceLock(serial, wait=1)    # 先等一会儿，等不到才报占用
-            self.assertGreaterEqual(time.time() - started, 0.9)
+            clock = Clock()
+            with patch.object(session, "time", clock), \
+                    self.assertRaises(session.DeviceBusyError):
+                session.DeviceLock(serial, wait=20)   # 等到 deadline 才报占用，不用真等 20 秒
+            self.assertGreaterEqual(clock.t, 20)
             other = session.DeviceLock(serial + "-different-device")
             other.close()
             child.terminate(); child.wait(timeout=10)
@@ -125,8 +126,8 @@ class LifecycleTests(unittest.TestCase):
         start.assert_called_once()
 
     def test_phone_conflict_message_preserves_cause_and_recovery_steps(self):
-        with patch.object(fast, "connect", side_effect=session.AccessibilityServiceAlreadyRegisteredError("first cause")), \
-             patch.object(fast, "accessibility_summary", return_value="只读检查：配置了 2 项服务"), \
+        with patch.object(phone_connection, "connect", side_effect=session.AccessibilityServiceAlreadyRegisteredError("first cause")), \
+             patch.object(phone_connection, "accessibility_summary", return_value="只读检查：配置了 2 项服务"), \
              contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(RuntimeError) as error:
                 fast.Phone("test")
@@ -137,7 +138,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_cli_operation_exception_still_closes_phone(self):
         d = Mock(); d.window_size.return_value = (1080, 2400); d.settings = {}
-        with patch.object(fast, "connect", return_value=d), \
+        with patch.object(phone_connection, "connect", return_value=d), \
              patch.object(fast, "execute", side_effect=RuntimeError("failed step")), \
              patch.object(sys, "argv", ["fast.py", "-s", "test", "check"]), \
              contextlib.redirect_stdout(io.StringIO()) as out:
@@ -149,7 +150,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_phone_setup_failure_closes_connected_service(self):
         d = Mock(); d.settings = {}; d.window_size.side_effect = RuntimeError("display unavailable")
-        with patch.object(fast, "connect", return_value=d), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(phone_connection, "connect", return_value=d), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "display unavailable"):
                 fast.Phone("test")
         d.close.assert_called_once()
@@ -164,7 +165,7 @@ class TaskTests(unittest.TestCase):
             api.job = job_stub()
             api._work([app.Task("广告开关", "run.py", ["-s", "test", "recipe"], uses_ui=True),
                        app.Task("通知", "chan_fast.py", uses_ui=True, channels=[]),
-                       app.Task("收尾", "run.py", ["-s", "test", "finish"])])
+                       app.Task("收尾", "run.py", ["-s", "test", "finish"], always_run=True)])
             self.assertEqual(len(api.runner.spawn_calls), 2)
             self.assertTrue(api.job.results[1]["skipped"])
             self.assertEqual(api.job.results[2]["rc"], 0)

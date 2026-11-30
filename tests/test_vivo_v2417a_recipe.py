@@ -1,32 +1,29 @@
 """V2417A：标题变化/确认关闭、服务开关保护和失败结果的离线回归。"""
-import contextlib
-import io
 from pathlib import Path
 import sys
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tool"))
+sys.path.insert(0, str(ROOT / "tests"))
 import adb_link
 import fast
 import run
-from fixtures import phone_mock
+import fixtures
+from fixtures import load_recipe, phone_mock
 
 
 class VivoV2417ARecipeTests(unittest.TestCase):
     def load(self, phone, only=None):
-        path = ROOT / "recipes/vivo-V2417A/recipe.py"
-        scope = {"p": phone, "ONLY": only if only is not None else ["__no_steps__"]}
-        with contextlib.redirect_stdout(io.StringIO()):
-            exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), scope)
+        scope, _ = load_recipe(phone, ROOT / "recipes/vivo/V2417A/V2417A.toml", only)
         return scope
 
     def test_model_is_matched_without_reference_and_records_exact_build(self):
         path, reference = run.recipe_for("V2417A", "vivo")
         self.assertFalse(reference)
-        self.assertEqual(Path(path).parent.name, "vivo-V2417A")
+        self.assertEqual(Path(path).parent.name, "V2417A")
         meta = run.recipe_meta(path)
         self.assertEqual(meta["build"], "PD2417D_A_16.2.14.1.W10")
         self.assertEqual(meta["models"], ["V2417A"])
@@ -37,7 +34,7 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         p.switches.return_value = [("天气服务异常提醒.有异常时提醒", True, (1, 2))]
         scope = self.load(p)
         with self.assertRaisesRegex(RuntimeError, "未识别全部目标"):
-            scope["close_named"](["天气服务"], "天气")
+            scope["close_named_vivo"](["天气服务"], "天气")
         p.off.assert_not_called()
 
     def test_unrelated_service_change_is_not_verified(self):
@@ -48,7 +45,7 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         ]
         scope = self.load(p)
         with self.assertRaisesRegex(RuntimeError, "其他开关状态变化"):
-            scope["close_named"](["天气服务"], "天气")
+            scope["close_named_vivo"](["天气服务"], "天气")
         self.assertEqual(scope["VERIFIED_SWITCHES"], 0)
         self.assertEqual(p.off.call_args.kwargs["keep"], ["气象预警"])
 
@@ -57,7 +54,7 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         p.switches.return_value = [("服务推荐.说明", True, (1, 2))]
         scope = self.load(p)
         with self.assertRaisesRegex(RuntimeError, "回读未确认"):
-            scope["close_named"](["服务推荐"], "负一屏")
+            scope["close_named_vivo"](["服务推荐"], "负一屏")
         self.assertEqual(scope["VERIFIED_SWITCHES"], 0)
 
     def test_real_engine_keeps_non_target_with_matching_prefix(self):
@@ -78,10 +75,12 @@ class VivoV2417ARecipeTests(unittest.TestCase):
             states[name] = not states[name]
 
         p.click.side_effect = toggle
-        p.off.side_effect = lambda **kwargs: fast.Phone.off(p, **kwargs)
+        # 拨动已搬进 Toggler（#1040）：把真引擎架在这台 Mock 上跑，门面只剩转发、调不到实现。
+        toggler = fixtures.bind_toggler(p, fast)
+        toggler.confirm = p.confirm          # 页面没有真弹窗：确认框仍由这条桩回答 None
+        p.off.side_effect = lambda **kwargs: fast.Toggler.off(toggler, **kwargs)
         scope = self.load(p)
-        with patch.object(fast.time, "sleep"):
-            scope["close_named"](["个性化广告"], "系统广告")
+        scope["close_named_vivo"](["个性化广告"], "系统广告")
         self.assertEqual(states, {"个性化广告": False, "个性化广告推荐": True})
         p.click.assert_called_once_with(1, 600)
         p.off.assert_called_once()
@@ -95,8 +94,9 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         states = {"个性化推荐": True, "个性化广告推荐": True}
         pending = []
         names = list(states)
+        # #565 后引擎剥掉状态尾缀，脚本收到的标题不再随状态变化。
         p.switches.side_effect = lambda: [
-            (name + ("，开启" if states[name] else "，关闭"), states[name], (index + 1, 2))
+            (name, states[name], (index + 1, 2))
             for index, name in enumerate(names)
         ]
         p.click.side_effect = lambda x, y: pending.append(names[x - 1])
@@ -122,11 +122,11 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         scope = self.load(p)
         scope["ONLY"].clear()
         action = Mock(side_effect=RuntimeError("入口不符"))
-        scope["step"]("应用商店")(action)
+        scope["rt"].run_step("应用商店", action)
         self.assertEqual(scope["FAILED_STEPS"], ["应用商店"])
         lost = Mock(side_effect=adb_link.DeviceLost("断开"))
         with self.assertRaises(adb_link.DeviceLost):
-            scope["step"]("天气")(lost)
+            scope["rt"].run_step("天气", lost)
 
     def test_home_restoring_hiboard_opens_settings_without_swiping_again(self):
         p = phone_mock()
@@ -138,7 +138,7 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         p.go.return_value = True
         scope = self.load(p)
         scope["hiboard_panel"]()
-        self.assertEqual([call.args[0] for call in p.d.shell.call_args_list],
+        self.assertEqual([call.args[0] for call in p.shell.call_args_list],
                          ["input keyevent HOME", "input keyevent HOME"])
         p.go.assert_called_once_with("设置", "更多设置")
 
@@ -148,7 +148,7 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         scope = self.load(p)
         with self.assertRaisesRegex(RuntimeError, "未回到系统桌面"):
             scope["hiboard_panel"]()
-        self.assertEqual([call.args[0] for call in p.d.shell.call_args_list],
+        self.assertEqual([call.args[0] for call in p.shell.call_args_list],
                          ["input keyevent HOME", "input keyevent HOME"])
         p.go.assert_not_called()
 
@@ -156,7 +156,7 @@ class VivoV2417ARecipeTests(unittest.TestCase):
         p = phone_mock()
         p.locked.return_value = False
         p.focus.return_value = "com.android.settings/com.android.settings.Settings$AdAndPrivacyActivityForOsTwo"
-        p.reader.shell.return_value = Mock(exit_code=0, output="Starting: Intent")   # Phone.start 走 reader
+        p.conn.reader.shell.return_value = Mock(exit_code=0, output="Starting: Intent")   # Phone.start 走 reader
         p.texts.return_value = [("个性化广告.关闭后仍会看到广告", (1, 2, 3, 4), None)]
         p.switches.return_value = [(name, False, (1, 600))
                                    for name in ("个性化广告", "个性化推荐", "智能推荐服务")]
