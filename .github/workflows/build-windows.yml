@@ -1,6 +1,7 @@
-# Windows 版：打包、冒烟测试、生成安装程序和便携版 zip。
+# 发版出包：Windows 安装程序与便携版 zip，外加手机版 release APK。
 # 只由发版动作手动触发：维护者先打 tag（docs/agents/release.md 的「出包点」），
-# owner 发版时在 Actions → build-windows → Run workflow 里填这个 tag。
+# owner 发版时在 Actions → build-windows → Run workflow 里填这个 tag，
+# 一次触发把 CI 能出的三类产物一次出齐。
 # 推 tag 不触发构建——tag 与 main 解耦，构建必须显式指定要打哪一个 tag。
 name: build-windows
 on:
@@ -112,3 +113,62 @@ jobs:
             gh release upload $tag $file.FullName
             if ($LASTEXITCODE -ne 0) { throw "上传失败：$($file.Name)" }
           }
+
+  # 手机版 APK 随发版一起出（docs/agents/release.md「手机版 APK」）：仓库没有
+  # .private/android-signing/ 时 assembleRelease 自动落到入库的固定调试签名
+  # （#1077，见 app/build.gradle.kts），CI 无需任何 secret。
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: android
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: 装 Gradle（与 android.yml 同版）
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: "9.8.2"
+      - name: 装构建用的 Python 3.12（Chaquopy 要它跑 pip）
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: 告诉 Gradle 用哪个 Python
+        run: echo "CHAQUOPY_PYTHON=$(command -v python3.12 || command -v python3)" >> "$GITHUB_ENV"
+      - name: 编译 release APK（缺正式证书时自动用固定调试签名）
+        run: gradle --console=plain assembleRelease
+      - name: 拿出 release APK（构建目录在 ~/Library/Caches，见 app/build.gradle.kts）
+        run: cp "$HOME/Library/Caches/aac-android/app/outputs/apk/release/"*.apk "$RUNNER_TEMP/"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-${{ inputs.tag }}
+          path: ${{ runner.temp }}/*.apk
+          if-no-files-found: error
+      - name: 上传到 Release（还没建草稿时只出 artifact）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          if ! gh release view "$tag" --json isDraft,assets > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            echo "还没有 $tag 的 Release，跳过上传；产物在本次 run 的 artifact 里，建好草稿后重跑一次即可。"
+            exit 0
+          fi
+          if [ "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" != "true" ]; then
+            echo "Release 已公开，保留已验证文件及 SHA256，不用重建产物覆盖。"
+            exit 0
+          fi
+          for f in "$RUNNER_TEMP"/*.apk; do
+            name="$(basename "$f")"
+            if jq -e --arg n "$name" '.assets | any(.name == $n)' "$RUNNER_TEMP/release.json" > /dev/null; then
+              echo "已存在，保留：$name"
+              continue
+            fi
+            gh release upload "$tag" "$f"
+            if [ $? -ne 0 ]; then exit 1; fi
+          done
