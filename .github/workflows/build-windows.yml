@@ -154,8 +154,7 @@ jobs:
       - name: 编译 release APK（缺正式证书时自动用固定调试签名）
         run: gradle --console=plain assembleRelease
       - name: 拿出 release APK（构建目录在 ~/Library/Caches，见 app/build.gradle.kts）
-        run: cp "$HOME/Library/Caches/aac-android/app/outputs/apk/release/"*.apk \
-          "$RUNNER_TEMP/AndroidAdCleaner-${{ steps.ver.outputs.ver }}-android-arm64.apk"
+        run: cp "$HOME/Library/Caches/aac-android/app/outputs/apk/release/"*.apk "$RUNNER_TEMP/AndroidAdCleaner-${{ steps.ver.outputs.ver }}-android-arm64.apk"
       - uses: actions/upload-artifact@v7
         with:
           name: android-${{ inputs.tag }}
