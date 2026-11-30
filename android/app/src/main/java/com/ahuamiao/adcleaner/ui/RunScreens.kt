@@ -278,6 +278,48 @@ private fun StepCounter(run: RunProgress) {
 
 // ---------- 完成 ---------- //
 
+// ---------- 这次改了什么（ADR-0046）：账本由引擎在执行结束时写好，这里只读脱敏后的记录 ----------
+
+@Composable
+private fun LedgerCard(model: AppModel) {
+    LaunchedEffect(Unit) { model.loadLedger() }
+    val view = remember(model.ledger) { LedgerView.of(model.ledger) } ?: return
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth()) {
+        Spacer(Modifier.height(16.dp))
+        SectionTitle("这次改了什么")
+        if (view.unconfirmed > 0) {
+            Text(
+                "其中 ${view.unconfirmed} 项没有确认生效；还原前请先核对。",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp, top = 4.dp),
+            )
+        }
+        Spacer(Modifier.height(8.dp))
+        Segments {
+            view.items.forEachIndexed { i, item ->
+                SegmentedListItem(
+                    shapes = ListItemDefaults.segmentedShapes(i, view.items.size),
+                    leadingContent = {
+                        Glyph(if (item.kind == "channel") R.drawable.ic_notifications_off else R.drawable.ic_extension)
+                    },
+                    supportingContent = {
+                        Text(listOf(item.sub, item.after).filter { it.isNotEmpty() }.joinToString(" · "))
+                    },
+                ) { Text(item.title) }
+            }
+        }
+        Row(
+            Modifier.padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            TextButton(onClick = model::exportLedger) { Text("导出脱敏清单") }
+            TextButton(onClick = model::openRestore) { Text("逐条还原") }
+        }
+    }
+}
+
 private data class DoneCopy(val title: String, val note: String)
 
 private fun doneCopy(run: RunProgress) = when (run.outcome) {
@@ -378,6 +420,8 @@ fun DoneScreen(model: AppModel, run: RunProgress) {
                 }
             }
             itemsIndexed(run.results) { i, r -> ResultRow(i, run.results.size, r) }
+            // 这次改了什么（ADR-0046）：账本有内容才显示；逐条还原在还原面板里勾选
+            item { LedgerCard(model) }
             // 脚本验得不够时的一句话，判据与措辞都在后端（tool/coverage_note.py，#1188）
             if (run.coverageNote.isNotEmpty()) {
                 item {

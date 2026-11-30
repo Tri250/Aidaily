@@ -14,6 +14,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
@@ -491,6 +492,51 @@ class AppModel(
         scope.launch {
             restoreResult = try {
                 backend.call("restore", serial, what)?.toString().orEmpty().trim().ifEmpty { "已处理。" }
+            } catch (e: EngineError) {
+                e.message.orEmpty()
+            }
+            restoring = false
+        }
+    }
+
+    // ---------- 变更账本（ADR-0046）---------- //
+
+    /** 最近一次执行的账本（后端已脱敏）；null = 没有条目或读不到。完成页与还原面板读它。 */
+    var ledger by mutableStateOf<JSONObject?>(null)
+        private set
+
+    /** 账本由引擎在执行结束写好，界面只读；执行中后端会拒绝，静默当成「还没有」。 */
+    fun loadLedger() {
+        val serial = device?.serial ?: return
+        scope.launch {
+            ledger = runCatching {
+                (backend.call("ledger", serial) as? JSONObject)?.optJSONObject("record")
+            }.getOrNull()
+        }
+    }
+
+    /** 导出脱敏清单：账本 JSON 复制到剪贴板，序列号后端已替换成占位符。 */
+    fun exportLedger() {
+        val record = ledger ?: return
+        scope.launch {
+            runCatching { backend.call("copy_text", record.toString(2)) }
+                .onFailure { notice = Notice("复制失败", it.message.orEmpty()) }
+        }
+    }
+
+    /** 按账本逐条还原（ADR-0046 FR-12）：勾哪些还原哪些；互斥与白名单校验由后端把守。 */
+    fun restoreItems(items: JSONArray) {
+        val serial = device?.serial
+        if (serial == null) {
+            restoreResult = "还没连上这台手机，先完成首页的设置。"
+            return
+        }
+        if (restoring) return
+        restoring = true
+        restoreResult = ""
+        scope.launch {
+            restoreResult = try {
+                backend.call("restore_items", serial, items)?.toString().orEmpty().trim().ifEmpty { "已处理。" }
             } catch (e: EngineError) {
                 e.message.orEmpty()
             }

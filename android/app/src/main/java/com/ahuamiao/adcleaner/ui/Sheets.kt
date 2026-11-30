@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
@@ -47,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -202,6 +204,12 @@ private val RestoreItems = listOf(
 
 @Composable
 private fun RestoreSheet(model: AppModel) {
+    // 按这次的账本逐条还原（ADR-0046 FR-12）：勾哪些还原哪些，「未确认」的默认不勾
+    LaunchedEffect(Unit) { model.loadLedger() }
+    val ledgerView = remember(model.ledger) { LedgerView.of(model.ledger) }
+    val checked = remember(ledgerView) {
+        mutableStateListOf<Boolean>().apply { addAll(ledgerView?.items?.map { it.confirmed } ?: emptyList()) }
+    }
     SheetBody {
         SheetTitle("还原改动")
         Segments {
@@ -212,6 +220,72 @@ private fun RestoreSheet(model: AppModel) {
                     shapes = ListItemDefaults.segmentedShapes(i, RestoreItems.size),
                     leadingContent = { Glyph(icon) },
                 ) { Text(label) }
+            }
+        }
+        if (ledgerView == null) {
+            Text(
+                "还没有可逐条还原的记录：先执行一次去广告，账本会记下每一项改动。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp, top = 16.dp),
+            )
+        } else {
+            Text(
+                "按这次的账本逐条还原",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(start = 8.dp, top = 16.dp),
+            )
+            Text(
+                "勾选要恢复的条目：渠道会重新打开，挂起的组件会解除挂起。「未确认」的条目默认不勾。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 8.dp, top = 4.dp),
+            )
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier.padding(top = 8.dp),
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 280.dp)
+                        .verticalScroll(rememberScrollState()),
+                ) {
+                    ledgerView.items.forEachIndexed { i, item ->
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Checkbox(checked = checked[i], onCheckedChange = { checked[i] = it })
+                            Column(Modifier.weight(1f)) {
+                                Text(item.title, style = MaterialTheme.typography.bodyMedium)
+                                if (item.sub.isNotEmpty()) {
+                                    Text(
+                                        item.sub,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            Text(
+                                item.after,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+            Button(
+                onClick = { model.restoreItems(ledgerView.checkedArray(checked)) },
+                enabled = checked.any { it } && !model.restoring,
+                modifier = Modifier.padding(top = 8.dp),
+            ) {
+                val n = checked.count { it }
+                Text(if (n == ledgerView.items.size) "全部还原" else "还原勾选项（$n）")
             }
         }
         Text(
