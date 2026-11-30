@@ -141,10 +141,21 @@ jobs:
           python-version: "3.12"
       - name: 告诉 Gradle 用哪个 Python
         run: echo "CHAQUOPY_PYTHON=$(command -v python3.12 || command -v python3)" >> "$GITHUB_ENV"
+      - name: 读版本号并校验 tag（与 windows job 同判据）
+        id: ver
+        working-directory: .
+        run: |
+          v="$(python3 gui/version.py)"
+          if [ "v$v" != "${{ inputs.tag }}" ]; then
+            echo "tag ${{ inputs.tag }} 与 gui/app.py 的 VERSION=$v 不一致：先按「出包点」收口，再打 tag" >&2
+            exit 1
+          fi
+          echo "ver=$v" >> "$GITHUB_OUTPUT"
       - name: 编译 release APK（缺正式证书时自动用固定调试签名）
         run: gradle --console=plain assembleRelease
       - name: 拿出 release APK（构建目录在 ~/Library/Caches，见 app/build.gradle.kts）
-        run: cp "$HOME/Library/Caches/aac-android/app/outputs/apk/release/"*.apk "$RUNNER_TEMP/"
+        run: cp "$HOME/Library/Caches/aac-android/app/outputs/apk/release/"*.apk \
+          "$RUNNER_TEMP/AndroidAdCleaner-${{ steps.ver.outputs.ver }}-android-arm64.apk"
       - uses: actions/upload-artifact@v7
         with:
           name: android-${{ inputs.tag }}
