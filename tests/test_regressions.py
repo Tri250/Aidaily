@@ -510,6 +510,32 @@ class LaunchTests(unittest.TestCase):
             self.assertTrue(p.safe_mode)
         self.assertNotIn("AAC_REF", os.environ)
 
+    def test_only_summary_lists_the_full_titles_it_matched(self):
+        # #1550：only 是子串匹配，「营销通知」会连带命中「营销通知2」；
+        # 汇总列出实际命中的完整标题，用户能看出连带关了哪些。
+        p = phone()
+        p.changed = []
+        p.off = Mock(side_effect=lambda only: (p.changed.extend(
+            [("", "营销通知"), ("", "营销通知"), ("", "营销通知2")]), 3)[1])
+        with patch.object(fast, "Phone", return_value=p), \
+             patch.object(sys, "argv", ["fast.py", "-s", "test", "only", "营销通知"]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            fast.main()
+        text = output.getvalue()
+        self.assertIn("关了 3 个", text)
+        self.assertIn("命中标题：营销通知 ×2、营销通知2（按「营销通知」子串匹配）", text)
+
+    def test_only_without_hits_prints_no_matched_titles_line(self):
+        p = phone()
+        p.changed = []
+        p.off = Mock(return_value=0)
+        with patch.object(fast, "Phone", return_value=p), \
+             patch.object(sys, "argv", ["fast.py", "-s", "test", "only", "开屏广告"]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            fast.main()
+        self.assertIn("关了 0 个", output.getvalue())
+        self.assertNotIn("命中标题", output.getvalue())
+
     def test_vivo_model_alias_and_version(self):
         for model in ("V2547DA", "V2547A"):
             path, reference = run.recipe_for(model, "vivo")

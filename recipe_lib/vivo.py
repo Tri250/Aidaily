@@ -127,6 +127,8 @@ def _vivo_gear_top_style(p, rt):
     判据用引擎的 icon_hit（沿用 #530 / ADR-0013）：它只认正好是「设置」的描述 / 正文，同页那条
     「去功能设置里重新开启」的说明行不会被点到，所以不用再按位置收一次。齿轮名字不是恰好
     「设置」（比如「更多设置」）的机型会在这里漏掉。
+    点完按 gear() 的同一份判据确认进了设置页（#1552）：点击被吞或跳错页就退回来再试下一个候选，
+    不把没落地的点击当成入口已打开。
     """
     for n in p.tree().iter("node"):
         if n.get("clickable") != "true" or not p.on_screen(n):
@@ -135,8 +137,12 @@ def _vivo_gear_top_style(p, rt):
             continue
         l, t, r, b = bounds(n)
         if r > l and b > t:
+            before = p.focus()
             p.click((l + r) // 2, (t + b) // 2); rt.clock.sleep(1.0)
-            return True
+            if p.in_settings_page():
+                return True
+            if p.focus() != before:     # 点进了别的页：退回来，别用旧树的坐标在新页上接着点
+                p.back(); rt.clock.sleep(0.6)
     return False
 
 def tap_row(p, rt, *args, **kwargs):

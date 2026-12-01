@@ -64,6 +64,35 @@ class GearStyleTests(unittest.TestCase):
         phone.back.assert_not_called()
 
 
+class GearTopLandingTests(unittest.TestCase):
+    """gear_top 点完要与 gear() 同一份判据确认落地（#1552）：点击被吞或跳错页时，
+    不能把没落地的点击当成入口已打开，跳错页要按 back() 收掉。"""
+
+    def test_a_click_that_never_lands_in_settings_is_not_accepted(self):
+        phone, g = scope()
+        phone.tree.return_value = ET.fromstring(GEAR_NODE)
+        phone.focus.side_effect = ["com.example/.Main", "com.example/.Other"]
+        phone.in_settings_page.return_value = False
+        self.assertFalse(g["gear_top"]())
+        phone.back.assert_called_once()
+
+    def test_a_landed_click_returns_true_without_pressing_back(self):
+        phone, g = scope()
+        phone.tree.return_value = ET.fromstring(GEAR_NODE)
+        phone.in_settings_page.return_value = True
+        self.assertTrue(g["gear_top"]())
+        phone.back.assert_not_called()
+
+    def test_a_swallowed_click_is_not_accepted_and_backs_nothing(self):
+        # 点击被吞：前台没变，没有页面可退，直接返回假
+        phone, g = scope()
+        phone.tree.return_value = ET.fromstring(GEAR_NODE)
+        phone.focus.return_value = "com.example/.Main"
+        phone.in_settings_page.return_value = False
+        self.assertFalse(g["gear_top"]())
+        phone.back.assert_not_called()
+
+
 class BrowserFlowTests(unittest.TestCase):
     def test_an_unknown_flow_fails_instead_of_falling_back_to_the_vivo_page(self):
         _phone, g = scope(BROWSER_FLOW="typo")

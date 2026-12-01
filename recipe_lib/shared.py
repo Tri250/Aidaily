@@ -101,6 +101,8 @@ def gear_top(p, rt):
 
         应用商店「我的」页有一条「去功能设置里重新开启」，含「设置」二字且可点，通用 gear() 会先命中它，
         点开的是手机清理的功能页——这就是沿用 #193 那组记录里商店四个入口全部找不到的真正原因。
+        点完要按 gear() 的同一份判据确认进了设置页（#1552）：点击被吞或跳错页就 p.back() 收掉，
+        别把没落地的点击当成入口已打开。
         """
         for n in p.tree().iter("node"):
             t = (n.get("text") or n.get("content-desc") or "").strip()
@@ -108,9 +110,13 @@ def gear_top(p, rt):
                 continue
             l, top, r, b = bounds(n)
             if b < p.H * 0.25 and (l + r) // 2 > p.W * 0.7:
+                before = p.focus()
                 p.click((l + r) // 2, (top + b) // 2)
                 rt.clock.sleep(1)
-                return True
+                if p.in_settings_page():
+                    return True
+                if p.focus() != before:
+                    p.back()      # 点开的是弹窗或别的页：收掉，别留给下一段（口径同 gear()，#1552）
         return False
     style = _style(rt, "GEAR_TOP_STYLE", ("text", "vivo"), "text")
     flows: dict[str, Callable[..., Any]] = {"text": text_style, "vivo": vivo_style}

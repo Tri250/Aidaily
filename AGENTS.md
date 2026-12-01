@@ -94,7 +94,7 @@ python3 tool/run.py devices
 | `python3 tool/fast.py -s S ls` | 列出当前屏幕的文字、开关状态、坐标 |
 | `python3 tool/fast.py -s S tap 隐私 广告` | 依次找到并点击这些文字，找不到会上下翻页 |
 | `python3 tool/fast.py -s S scan` | 翻完整页，列出所有开关和状态 |
-| `python3 tool/fast.py -s S only 个性化推荐,开屏广告` | 当前页只关标题含这些词的开关 |
+| `python3 tool/fast.py -s S only 个性化推荐,开屏广告` | 当前页只关标题含这些词的开关（子串匹配，「营销通知」会连带命中「营销通知2」，汇总里会列出命中的完整标题） |
 | `python3 tool/fast.py -s S off 帮助,安全` | 当前页关掉所有开关，标题含这些词的保留 |
 
 - 打开系统设置首页：`adb -s S shell am start -f 0x10008000 -a android.settings.SETTINGS`（`-f 0x10008000` 防止回到上次停留的子页）。

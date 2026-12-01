@@ -7,7 +7,7 @@
   fast.py -s SERIAL tap 文字 [文字…]    依次点（找不到会往下翻着找）
   fast.py -s SERIAL off [保留词,…]      当前列表里开着的开关全关（保留词命中的不动），一路翻到底
   fast.py -s SERIAL scan                 只读：翻到底列出所有开关
-  fast.py -s SERIAL only 词,词…         只关标题含这些词的开关
+  fast.py -s SERIAL only 词,词…         只关标题含这些词的开关（子串匹配，同前缀标题会一起命中）
   fast.py -s SERIAL run 机型脚本.py         跑一个品牌机型脚本
 在脚本里：from fast import Phone
 """
@@ -546,8 +546,17 @@ def execute(p, cmd, rest):
             p.top(); p.ls()
         print(f"{len(seen)} 个开关，开着 {sum(seen.values())} 个，{time.time()-t:.1f} 秒")
     elif cmd == "only":
-        t = time.time(); n = p.off(only=rest[0].split(","))
+        words = rest[0].split(",")
+        t = time.time(); n = p.off(only=words)
         print(f"关了 {n} 个，{time.time()-t:.1f} 秒")
+        # only 是子串匹配（#1448/#1550）：「营销通知」会连带命中「营销通知2」。
+        # 汇总里列出实际命中的完整标题，用户能看出连带关了哪些；一个都没关上就不加这行。
+        titles = [title for _page, title in p.changed]
+        if titles:
+            uniq = list(dict.fromkeys(titles))
+            print("命中标题：" + "、".join(
+                f"{title} ×{titles.count(title)}" if titles.count(title) > 1 else title
+                for title in uniq) + f"（按「{'、'.join(words)}」子串匹配）")
     elif cmd == "run":
         p.safe_mode = p.safe_mode or "--ref" in rest    # 参考脚本：off() 不做整页全关，由 run.py 传下来
         rest = [x for x in rest if x != "--ref"]

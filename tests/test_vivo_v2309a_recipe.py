@@ -103,6 +103,20 @@ class VivoV2309ARecipeTests(unittest.TestCase):
         self.assertTrue(call(scope, "gear_top"))
         p.click.assert_called_once_with(*GEAR_CENTER)
 
+    def test_gear_top_click_that_fails_to_land_is_not_accepted(self):
+        """#1552：点完要与 gear() 同一份判据确认落地；跳错页就退回来，不返回真。"""
+        p = make_phone(GEAR_ICON)
+        p.in_settings_page.return_value = False
+        p.focus.side_effect = ["com.bbk.appstore/.MainActivity", "com.other/.Promo"]
+        self.assertFalse(call(load(p, RECIPE), "gear_top"))
+        p.back.assert_called_once()
+
+    def test_gear_top_landed_click_is_accepted(self):
+        p = make_phone(GEAR_ICON)
+        p.in_settings_page.return_value = True
+        self.assertTrue(call(load(p, RECIPE), "gear_top"))
+        p.back.assert_not_called()
+
     def test_about_row_clicks_row_middle_not_title_text(self):
         """点左侧标题文字不跳转（V1986A 同此），落点要落在行宽 40% 处。"""
         p = make_phone(ABOUT_ROW)
