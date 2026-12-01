@@ -329,6 +329,12 @@ def suspended(serial, pkg):
     return out.endswith("true")
 
 
+def processes(serial, pkg):
+    """force-stop 之后这个包还有没有活着的进程。pidof 读不出输出按「没有」处理：
+    这里只用来如实报告，读不出不能反着说还在跑。"""
+    return bool(sh(serial, f"pidof {pkg}").strip())
+
+
 def installed(serial, pkg):
     return "package:" in sh(serial, f"pm path {pkg}")
 
@@ -679,8 +685,11 @@ def cmd_suspend(serial, rest):
         if suspended(serial, p):
             record(serial, [p], backup=d)
             extra = ""
+            # 挂起不杀已运行的进程：广告服务常常正跑着，补一刀 force-stop 让它退出
+            # （对齐 quickapp off 的先例）；有没有真退出如实报告，系统会再拉起的机型
+            # 报了也只是知会，不算失败。
+            sh(serial, f"am force-stop {p}")
             if p in MSA_PKGS:
-                sh(serial, f"am force-stop {p}")
                 original = chain3_state(serial)
                 if original:
                     chain3_remember(device_key(serial), d, original)     # 落盘早于打开 chain3
@@ -693,6 +702,8 @@ def cmd_suspend(serial, rest):
                 else:
                     extra = "；部分完成：" + network["reason"]
                     failures += 1
+            if processes(serial, p):
+                extra = (extra + "；" if extra else "") + "进程仍在运行（挂起仍有效）"
             print(f"  {p}：已挂起{extra}")
         else:
             failures += 1

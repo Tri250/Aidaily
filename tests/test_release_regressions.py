@@ -194,6 +194,60 @@ class GlobalMsaNetTests(unittest.TestCase):
         net.assert_called_once_with("test", True, self.GLOBAL, chain3="")
 
 
+class SuspendExitTests(unittest.TestCase):
+    """挂起不杀已运行的进程：广告服务常常正跑着，所有包挂起后补 force-stop 让它退出
+    （先例 quickapp off）；退没退出如实报告，被系统再拉起的机型只知会、不算失败。"""
+    DOMAIN = "packages"
+
+    def setUp(self):
+        fake_adb(self)
+
+    def test_non_msa_suspend_also_force_stops_and_exits_cleanly(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(run, "latest_backup", return_value=directory), \
+             patch.object(run, "suspended", return_value=True), \
+             patch.object(run, "sh_all", return_value="Success"), \
+             patch.object(run, "sh", return_value="") as shell, \
+             patch.object(sys, "argv", ["run.py", "-s", "test", "suspend", "com.test.ads"]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(run.main(), 0)
+            sent = [c.args[1] for c in shell.call_args_list]
+            self.assertIn("am force-stop com.test.ads", sent)
+            self.assertIn("pidof com.test.ads", sent)
+            self.assertIn("已挂起", output.getvalue())
+            self.assertNotIn("进程仍在运行", output.getvalue())
+            self.assertIn("com.test.ads", Path(directory, "suspended.txt").read_text())
+
+    def test_process_that_stays_after_force_stop_is_reported_not_failed(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(run, "latest_backup", return_value=directory), \
+             patch.object(run, "suspended", return_value=True), \
+             patch.object(run, "processes", return_value=True), \
+             patch.object(run, "sh_all", return_value="Success"), patch.object(run, "sh"), \
+             patch.object(sys, "argv", ["run.py", "-s", "test", "suspend", "com.test.ads"]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(run.main(), 0)
+        self.assertIn("进程仍在运行（挂起仍有效）", output.getvalue())
+
+    def test_msa_force_stops_before_cutting_network(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(run, "latest_backup", return_value=directory), \
+             patch.object(run, "suspended", return_value=True), \
+             patch.object(run, "processes", return_value=False), \
+             patch.object(run, "chain3_state", return_value=""), \
+             patch.object(run, "msa_net", autospec=True,
+                          return_value={"ok": True, "supported": True, "chain3": "", "reason": ""}) as net, \
+             patch.object(run, "sh_all", return_value="Success"), patch.object(run, "sh") as shell, \
+             patch.object(sys, "argv", ["run.py", "-s", "test", "suspend", run.MSA]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(run.main(), 0)
+            sent = [c.args[1] for c in shell.call_args_list]
+            self.assertIn("am force-stop " + run.MSA, sent)
+            self.assertIn("已挂起，已禁止联网", output.getvalue())
+            self.assertNotIn("进程仍在运行", output.getvalue())
+            net.assert_called_once_with("test", False, run.MSA, chain3="")
+
+
 class Chain3Harness(unittest.TestCase):
     """#945：挂起 msa 时 set-chain3-enabled 是设备级副作用，解除挂起要按挂起前的原值写回。"""
 
