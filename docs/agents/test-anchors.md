@@ -90,20 +90,23 @@
 | `test_vocab.py` | 品牌词库：词条有出处、键与入口速查相同、同页保留项只在那一页成立，以及 gaps 查漏。 | 156 |
 | `test_events.py` | 引擎事件的词表与解析：六个 kind、固定前缀、坏行当没有，写出的行中文逐字、逐行 flush。 | 18 |
 | `test_engine_events.py` | 引擎侧在语义发生地发事件，人话逐字不变。 | 36 |
+| `test_ledger.py` | 变更账本：条目落盘、脱敏导出、还原计划白名单与互斥。 | 51 |
+| `test_chan_reasons.py` | 营销通知判定理由：扫描行带 reason，与渠道判定词表同源。 | 9 |
+| `test_rulepack.py` | 规则包底座：字段白名单、SHA-256 清单与页面树元数据迁移。 | 35 |
 | `test_client_events.py` | 客户端只认引擎事件：事件行不进日志、人话本身不改状态。 | 35 |
 | `test_summary.py` | 结果摘要的唯一定义：一段 tail 怎么说成一句话，两个宿主与两条链路说同一句。 | 16 |
 | `test_coverage_note.py` | 结果页验证档位提示的唯一定义：说不说的判据、按宿主分叉的措辞（整句逐字），与档位词表的对应。 | 15 |
 | `test_channel_classification.py` | 渠道判定：哪些渠道算营销、受保护、默认不勾，扫描因此列出谁、排除谁。 | 81 |
-| `test_channel_outcomes.py` | 渠道批处理的结局记账与上报：一项的结局是值，怎么记、怎么报由几张表定。 | 213 |
+| `test_channel_outcomes.py` | 渠道批处理的结局记账与上报：一项的结局是值，怎么记、怎么报由几张表定。 | 217 |
 | `test_channel_page.py` | 渠道页：从哪条路走进去、认出的是不是渠道页、从哪一行拿开关。 | 152 |
 | `test_channel_snapshot.py` | 屏幕快照 / 通知清单 / 意图 / 进度四个值类型：构造、JSON 往返，以及每个意图种类只经基座唯一执行点落地。 | 60 |
 | `test_channel_decide.py` | 渠道页的认页决策是屏幕快照上的纯函数：认出哪一行、卡在哪一阶段、哪些行可拨。 | 61 |
 | `test_channel_arrive.py` | 渠道页的到达决策：六条路线与三条失败路径各自该发哪个意图、结局是什么。 | 31 |
 | `test_channel_toggle.py` | 渠道拨动的决定：能不能点、重试还是放弃、点后消失与灰态各自算什么。 | 21 |
 | `test_channel_batch.py` | 渠道批处理策略：清单→队列的预筛、两趟门槛、重试挑行与收尾复查豁免，逐条结局用纯数据证明。 | 43 |
-| `test_chan_reasons.py` | 渠道扫描的判定理由跟着行走：勾与不勾都说得出依据，判据只读 ChannelJudgement（ADR-0046）。 | 9 |
 | `test_phone_facade.py` | Phone 门面 + 两个基座 + 五个阶段的对外契约。 | 66 |
 | `test_phone_base.py` | 两个基座可以各自独立构造，不必造整台 Phone。 | 22 |
+| `test_phone_screen.py` | 观测基座：读屏、认行、页面诊断、视口几何与动作原语的可观察行为（前台解析、落点、下发命令、抛出文案）。 | 85 |
 | `test_phone_sessions.py` | 三个跨阶段会话对象，门面用显式属性转发过去。 | 12 |
 | `test_phone_toggler.py` | 拨动阶段：这一页该关的开关真的被关掉，含确认框判定与等待、页顶复位与残留提示；`drive()` 装的假钟要还原。 | 82 |
 | `test_phone_navigator.py` | 导航阶段的对外契约：go / tab / 入口与落点确认，含底部标签带内三层匹配与齿轮点完的落点校验。 | 93 |
@@ -129,10 +132,10 @@
 | `test_xiaomi_ads_recipe.py` | 小米系统广告五台机：直达不通退回菜单的两个出口、设置搜索搜不到的那条失败，以及「安全」标签的重试轮与切完再翻一次——快照在「隐私与安全」那一步就断了。 | 57 |
 | `test_backups.py` | 备份目录的命名、扫描与 <型号>-gui 兜底。 | 35 |
 | `test_captures.py` | 失败现场落盘：两处留现场写原文、没目录不写、归档名与体积报数。 | 18 |
-| `test_error_report.py` | 错误上报：内容脱敏、预览与发送一致、限频、安装编号与服务器回应。 | 38 |
+| `test_error_report.py` | 错误上报：内容脱敏、预览与发送一致、限频、安装编号与服务器回应。 | 75 |
 | `test_diagnostics.py` | 设备诊断文本的唯一定义：给定一份整理好的 state，整段输出逐字等于什么，含按分支的措辞与脱敏。 | 35 |
-| `test_updates.py` | 应用内更新：真实字节下载与状态迁移，网络与安装由边界替身接管。 | 63 |
-| `test_update_install.py` | 在临时目录里真正换文件：回滚、保留卸载器与新进程健康回执。 | 77 |
+| `test_updates.py` | 应用内更新：真实字节下载与状态迁移，网络与安装由边界替身接管。 | 227 |
+| `test_update_install.py` | 在临时目录里真正换文件：回滚、保留卸载器与新进程健康回执。 | 286 |
 | `test_win_preflight.py` | Windows 启动失败归因：缺 WebView2、MOTW、托管 dll 被判远程。 | 77 |
 | `test_win_dotnet_config.py` | 随包分发的 <exe>.config 让包内托管 dll 不被判成网络位置。 | 11 |
 | `test_hdc_fetch.py` | HDC 只在构建期下载、按钉死的 SHA-256 校验并解包。 | 33 |
@@ -153,11 +156,11 @@
 | `test_web_client.py` | 前端用例的代跑与守卫：tests/js/ 的 jsdom 用例由它在 unittest 里跑。 | 8 |
 | `test_fixtures.py` | 夹具本身的行为：样本、假时钟、时间轴与假 Phone。 | 27 |
 | `test_compare_phone_state.py` | 两个对拍驱动自己管基线 worktree：未知 SHA 报错且不留下 worktree，不指定基线时仍认手工备好的 tool 目录。 | 3 |
-| `test_mutation_scope.py` | 模块 → 测试范围的映射：严格档名单与它不漂、每个目标都在仓库里、选择结果去重保序、摘掉的类确实挂在被收集的文件上，改动面只挑映射表里的模块，summary 一节的结论与 pragma 计数，以及「无可变异节点」的判据。 | 31 |
+| `test_mutation_scope.py` | 模块 → 测试范围的映射：严格档名单与它不漂、每个目标都在仓库里、选择结果去重保序、摘掉的方法确实挂在被收集的文件上，副本的 src 是 tool、gui 与手机版替换层的镜像，改动面只挑映射表里的模块、表外的 gui 与手机版模块逐条报出来，summary 一节的结论与 pragma 计数，以及「无可变异节点」的判据。 | 59 |
 | `test_android_bundle.py` | APK 里那批 gui 文件必须覆盖 gui/app.py 的导入期依赖。 | 11 |
 | `test_tool_package.py` | tool/ 的出厂引擎与仓库工具链边界：两份冻结名单与文件系统全等、引擎不拖进工具链、打包清单不含 devtools/。 | 12 |
-| `test_android_shim.py` | 手机版替换层：不连手机，替换掉执行通道与读屏。 | 184 |
-| `test_android_view.py` | 手机版界面的判断：结果怎么说、什么时候挡住开始、反馈网址怎么截。 | 125 |
+| `test_android_shim.py` | 手机版替换层：不连手机，替换掉执行通道与读屏。 | 540 |
+| `test_android_view.py` | 手机版界面的判断：结果怎么说、什么时候挡住开始、反馈网址怎么截。 | 220 |
 | `test_android_version.py` | 单键 getprop 读不到版本时按分区属性回退。 | 7 |
 | `test_android_smoke.py` | 真机冒烟：出包、装机、启动、执行、还原三段各自出结论。 | 208 |
 | `test_api_structure.py` | 窗口桥契约与客户端三块的责任边界。 | 15 |
@@ -174,7 +177,6 @@
 | `test_run_commands.py` | run.py 的命令接口与它产出的诊断：退出码只在出口、多余往返的守卫、「只是搬家」的对拍，以及设备名与收尾快照。 | 111 |
 | `test_adapt_cli.py` | adapt.py 三条子命令对外的退出码与两路输出，survey 试入口的三种结局与 `-s S adapt` 的转发，以及 TSV 解析、草稿生成、自检报告与探路导航。 | 167 |
 | `test_chan_cli_baseline.py` | 渠道引擎三个子命令的 CLI 输出基线：scan / off / on 的退出码、输出行与分支守卫。 | 6 |
-| `test_ledger.py` | 变更账本与单条还原（ADR-0046）：条目只写实际观察到的结论、还原参数只认白名单方法、串号精确匹配坏文件跳过，以及给前端的账本先脱敏。 | 52 |
 | `test_gh.py` | 工具层共用的 gh 会话：失败取错误输出、为空退回标准输出，以及判 JSON 的三档报错。 | 15 |
 | `test_claim.py` | 开工认领：一条命令写认领评论并摘待办标签，仲裁只看票下评论。 | 90 |
 | `test_triage_audit.py` | triage 四条集合判据，登记表与脚本常量逐项对拍。 | 36 |
@@ -184,7 +186,6 @@
 | `test_ticket_ref.py` | 分支名与 PR 正文指到同一张票。 | 28 |
 | `test_comment_tickets.py` | 新写的行里挂的票号要与这次 PR 有关。 | 32 |
 | `test_verify_ledger.py` | 配方验证台账：每个配方文件一行、缺记录显示未记录，以及 status-json 带出的覆盖度、证据来源与验证日期。 | 81 |
-| `test_rulepack.py` | 规则包底座（ADR-0047）：字段白名单与越界路径拦得住、清单完整性、版本匹配只做前缀，以及页面树元数据全部能迁出成合法草案。 | 35 |
 | `test_unittest_summary.py` | CI 的测试结果表格与锚点体量：列取错或漏算跳过数即红，断言按口径计数、超限各列一行。 | 29 |
 | `test_release_assets.py` | 下载页 REL 与 Release 附件的对账。 | 81 |
 | `test_release_meta.py` | 发版校验清单从 Release 事实生成（devtools/release_meta.py）：退出码、清单文本与写盘。 | 100 |

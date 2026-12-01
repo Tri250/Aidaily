@@ -4,6 +4,7 @@
 后并入的票号文件按主题接在下面，各自的来源与票号写在那段注释里。
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -13,9 +14,10 @@ import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from gui import adb as adb_mod
 from gui import app
@@ -1000,6 +1002,488 @@ class ClientKeepsGoingTests(unittest.TestCase):
         self.assertEqual(len(api.runner.spawn_calls), 2)      # 后面那一步照常起
         self.assertEqual(api.job.results[0]["rc"], 1)         # 读屏超时的那一步仍算失败
         self.assertNotIn("skipped", api.job.results[1])
+
+
+# ---------- gui/adb.py 的变异判据（#1429） ----------
+# 平台名、路径拼接、下载器状态与进度都在这一段断言：假 data 顶替磁盘、假响应顶替网络，
+# 被测的是「改了哪个常量或键名会变」。
+class AdbExeNameTests(unittest.TestCase):
+    def test_the_executable_name_follows_the_platform(self):
+        with patch.object(adb_mod, "_WINDOWS", True):
+            self.assertEqual(adb_mod.adb_exe(), "adb.exe")
+        with patch.object(adb_mod, "_WINDOWS", False):
+            self.assertEqual(adb_mod.adb_exe(), "adb")
+
+
+class AdbOkTests(unittest.TestCase):
+    def test_a_broken_invocation_is_not_a_usable_adb(self):
+        """起不来（文件没了、超时）不是「版本不够」，但结论一样：这份 adb 不能用。"""
+        with patch.object(adb_mod.toolpath.tool("adb_link"), "invoke", side_effect=OSError("boom")):
+            self.assertFalse(adb_mod.adb_ok("/some/adb"))
+
+
+class AdbFromInputTests(unittest.TestCase):
+    def test_empty_input_means_automatic_lookup(self):
+        self.assertEqual(adb_mod.adb_from_input(None), "")
+        self.assertEqual(adb_mod.adb_from_input("   "), "")
+
+    def test_quotes_are_peeled_and_the_path_made_absolute(self):
+        self.assertEqual(adb_mod.adb_from_input(' "/opt/sdk/adb" '), os.path.abspath("/opt/sdk/adb"))
+
+    def test_a_drive_letter_is_not_treated_as_a_quote(self):
+        self.assertEqual(adb_mod.adb_from_input("X:/sdk/adb.exe"), os.path.abspath("X:/sdk/adb.exe"))
+
+    def test_a_directory_gets_the_executable_name_appended(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(adb_mod.adb_from_input(folder), os.path.join(folder, adb_mod.adb_exe()))
+
+
+class AdbPresentTests(unittest.TestCase):
+    def test_no_adb_is_never_present(self):
+        self.assertFalse(adb_mod.adb_present("", "S"))
+
+    def test_the_phone_gets_ten_seconds_to_come_back(self):
+        class Connection:
+            seen = None
+
+            def __init__(self, serial, adb=None):
+                self.serial, self.adb = serial, adb
+
+            def alive(self, wait=0):
+                Connection.seen = wait
+                return True
+
+        with patch.object(adb_mod.toolpath.tool("adb_link"), "Connection", new=Connection):
+            self.assertTrue(adb_mod.adb_present("/some/adb", "S"))
+        self.assertEqual(Connection.seen, 10)
+
+
+class FindAdbCandidateListTests(TempRoot):
+    def test_the_system_fallbacks_are_handed_over_verbatim(self):
+        """system SDK（Windows 的 LOCALAPPDATA）、homebrew、/usr/local 三段写错一个都不行（#311）。"""
+        seen = {}
+
+        # LOCALAPPDATA 只在 Windows 上有：不造一个值的话，去掉它的变异体与原文在本机同结果
+        with patch.dict(os.environ, {"LOCALAPPDATA": "C:/Users/someone"}), \
+                patch.object(adb_mod.toolpath.tool("adb_link"), "adb_candidates",
+                             side_effect=lambda **kwargs: seen.update(kwargs) or []), \
+                patch.object(adb_mod, "adb_ok", return_value=False):
+            self.assertIsNone(adb_mod.find_adb(self.platform_tools))
+        self.assertEqual(seen["first"], (self.downloaded,))
+        self.assertEqual(seen["last"], (
+            os.path.join("C:/Users/someone", "Android", "Sdk", "platform-tools", "adb.exe"),
+            "/opt/homebrew/bin/adb", "/usr/local/bin/adb"))
+
+    def test_without_localappdata_the_windows_fallback_starts_from_android(self):
+        """非 Windows 上没有这个变量：拼出来的是相对路径，别拿占位串当目录。"""
+        seen = {}
+
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(adb_mod.toolpath.tool("adb_link"), "adb_candidates",
+                             side_effect=lambda **kwargs: seen.update(kwargs) or []), \
+                patch.object(adb_mod, "adb_ok", return_value=False):
+            adb_mod.find_adb(self.platform_tools)
+        self.assertEqual(seen["last"][0], os.path.join("", "Android", "Sdk", "platform-tools", "adb.exe"))
+
+    def test_a_manual_path_goes_in_front_of_the_downloaded_one(self):
+        seen = {}
+
+        with patch.object(adb_mod.toolpath.tool("adb_link"), "adb_candidates",
+                          side_effect=lambda **kwargs: seen.update(kwargs) or []), \
+                patch.object(adb_mod, "adb_ok", return_value=False):
+            adb_mod.find_adb(self.platform_tools, self.manual)
+        self.assertEqual(seen["first"], (self.manual, self.downloaded))
+
+
+PINNED = {"Darwin": ("platform-tools_r37-darwin.zip", "deadbeef")}
+MIRRORS = [("镜像甲", "https://mirror.test/")]
+LATEST = {"Darwin": "https://google.test/latest.zip"}
+
+
+class FakeDataRoot:
+    """下载器要的三处路径（生产侧是 `gui/app.py` 的 `ClientData`）。"""
+
+    def __init__(self, root):
+        self.root = root
+        self.adb_zip = os.path.join(root, "platform-tools.zip")
+        self.platform_tools = os.path.join(root, "platform-tools")
+        self.ensured = 0
+
+    def ensure(self):
+        self.ensured += 1
+        os.makedirs(self.root, exist_ok=True)
+
+
+class DownloaderBase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        self.data = FakeDataRoot(self.root)
+        self.downloader = adb_mod.AdbDownloader(self.data, version="1.2.3",
+                                                pinned=PINNED, mirrors=MIRRORS, latest=LATEST)
+        system = patch.object(adb_mod.platform, "system", return_value="Darwin")
+        system.start()
+        self.addCleanup(system.stop)
+
+
+class DownloaderStateTests(DownloaderBase):
+    def test_a_fresh_downloader_reports_idle(self):
+        self.assertEqual(self.downloader.download_state(), {"state": "idle", "pct": 0, "msg": ""})
+
+    def test_the_sources_are_the_pinned_mirrors_then_googles_latest(self):
+        self.assertEqual(self.downloader.adb_sources(), [
+            ("镜像甲", "https://mirror.test/platform-tools_r37-darwin.zip", "deadbeef"),
+            ("Google 官网（最新版）", "https://google.test/latest.zip", None),
+        ])
+
+
+class FetchTests(DownloaderBase):
+    """`_fetch` 的落盘与进度：假响应按 `read(size)` 切片返回，记下每次读之前报的百分比。"""
+
+    def fetch(self, body: bytes, digest=None, *, length=True):
+        seen = []
+
+        class Response(io.BytesIO):
+            headers = {"Content-Length": str(len(body))} if length else {}
+
+            def read(self, size=-1):
+                seen.append((size, self.owner.downloader.dl["pct"]))
+                return super().read(size)
+
+        response = Response(body)
+        response.owner = self
+        opened = {}
+
+        def urlopen(request, timeout=None):
+            opened["request"], opened["timeout"] = request, timeout
+            return response
+
+        with patch.object(adb_mod.urllib.request, "urlopen", side_effect=urlopen):
+            self.downloader._fetch("镜像甲", "https://mirror.test/x.zip", digest, self.data.adb_zip)
+        return seen, opened
+
+    def test_the_body_is_streamed_in_64k_chunks(self):
+        seen, _ = self.fetch(b"A" * (65536 * 2 + 1))
+        self.assertEqual([size for size, _ in seen], [65536] * 4, "一次性 slurp 会让进度条没有中间值")
+
+    def test_progress_tracks_the_bytes_received_against_content_length(self):
+        seen, _ = self.fetch(b"A" * (65536 * 2 + 1))
+        self.assertEqual([pct for _, pct in seen][:3], [0, 49, 99])
+        self.assertEqual(self.downloader.download_state(),
+                         {"state": "running", "pct": 100, "msg": "正在从镜像甲下载 platform-tools……"})
+
+    def test_without_a_content_length_the_progress_stays_at_zero(self):
+        """服务端不给长度时算不出百分比：留 0，别拿「一个 chunk」当总量。"""
+        self.fetch(b"A" * 10, length=False)
+        self.assertEqual(self.downloader.download_state()["pct"], 0)
+
+    def test_the_request_names_the_client_version_and_times_out(self):
+        _, opened = self.fetch(b"A")
+        self.assertEqual(opened["request"].full_url, "https://mirror.test/x.zip")
+        self.assertEqual(opened["request"].get_header("User-agent"), "AndroidAdCleaner/1.2.3")
+        self.assertEqual(opened["timeout"], 20)
+
+    def test_the_archive_lands_byte_for_byte(self):
+        body = b"payload-bytes"
+        self.fetch(body)
+        with open(self.data.adb_zip, "rb") as handle:
+            self.assertEqual(handle.read(), body)
+
+    def test_a_digest_mismatch_refuses_the_archive(self):
+        with self.assertRaises(ValueError) as caught:
+            self.fetch(b"A", digest="0" * 64)
+        self.assertEqual(str(caught.exception), "文件校验不对，可能下载不完整或被改动")
+
+    def test_a_matching_digest_passes(self):
+        body = b"payload-bytes"
+        self.fetch(body, digest=hashlib.sha256(body).hexdigest())
+
+
+class DownloadTests(DownloaderBase):
+    SOURCE = ("镜像甲", "https://mirror.test/x.zip", "deadbeef")
+
+    def run_download(self, archive: bytes, *, failing=False, windows=False, sources=None):
+        calls = []
+
+        def fetch(label, url, digest, zp):
+            calls.append((label, url, digest))
+            if failing:
+                raise OSError("boom")
+            with open(zp, "wb") as handle:
+                handle.write(archive)
+
+        sources = sources or [self.SOURCE]
+        with patch.object(adb_mod.AdbDownloader, "_fetch", side_effect=fetch), \
+                patch.object(adb_mod.os, "chmod") as chmod, \
+                patch.object(adb_mod, "_WINDOWS", windows):
+            self.downloader._download(lambda: sources)
+        return calls, chmod
+
+    def archive(self) -> bytes:
+        path = os.path.join(self.root, "fixture.zip")
+        with zipfile.ZipFile(path, "w") as bundle:
+            bundle.writestr("platform-tools/adb", b"adb-binary")
+        with open(path, "rb") as handle:
+            return handle.read()
+
+    def test_a_good_archive_is_unpacked_made_executable_and_cleaned_up(self):
+        calls, chmod = self.run_download(self.archive())
+        adb = os.path.join(self.data.platform_tools, "adb")
+        self.assertEqual(self.downloader.adb, adb)
+        self.assertEqual(self.downloader.download_state(), {"state": "done", "pct": 100, "msg": "adb 已就绪"})
+        self.assertTrue(os.path.isfile(os.path.join(self.data.platform_tools, "adb")))
+        self.assertFalse(os.path.exists(self.data.adb_zip), "zip 解完要删掉")
+        self.assertEqual(chmod.call_args_list, [((adb, 0o755),)])
+        self.assertEqual(self.data.ensured, 1)
+        self.assertEqual(calls, [("镜像甲", "https://mirror.test/x.zip", "deadbeef")])
+
+    def test_windows_needs_no_chmod(self):
+        _, chmod = self.run_download(self.archive(), windows=True)
+        chmod.assert_not_called()
+
+    def test_every_source_failing_reports_the_reasons_it_tried(self):
+        sources = [self.SOURCE, ("镜像乙", "https://mirror.test/y.zip", None)]
+        calls, _ = self.run_download(b"", failing=True, sources=sources)
+        self.assertEqual(calls, sources)
+        self.assertEqual(self.downloader.download_state(),
+                         {"state": "error", "pct": 0, "msg": "下载失败：镜像甲：boom；镜像乙：boom"})
+        self.assertFalse(os.path.exists(self.data.adb_zip))
+
+
+# ---------- #1535：变异判据补的断言 ----------
+# 这些函数原先只被间接 patch 掉，命令行与默认值本身没有断言；mutant 在
+# 「改了参数但结论不变」的路径上存活。这里把每条命令对外可见的部分（argv、
+# 解码参数、默认超时）钉住，阈值语义仍由上面的用例守。
+
+
+class AdbRunCommandTests(unittest.TestCase):
+    """`_adb_run` 是 present / detached / wait_for / alive 共用的那条命令行。"""
+
+    def test_the_capture_flags_and_the_timeout_are_part_of_the_contract(self):
+        done = SimpleNamespace(stdout="ok", stderr="warn", returncode=3)
+        with patch.object(adb_link.subprocess, "run", return_value=done) as ran:
+            result = adb_link._adb_run("/usr/bin/adb", ["-s", "S", "shell", "x"], 7)
+        self.assertEqual(ran.call_args, call(
+            ["/usr/bin/adb", "-s", "S", "shell", "x"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=7, creationflags=adb_link.NOWIN))
+        self.assertEqual((result.stdout, result.stderr, result.returncode), ("ok", "warn", 3))
+        self.assertEqual(result.output, "ok")
+
+
+class StateQueryTests(unittest.TestCase):
+    """present / detached 共用 `get-state`：argv 与超时相同，只有结论不同。"""
+
+    def query(self, function, adb="/usr/bin/adb", **fields):
+        done = adb_link.ShellResult(**fields)
+        with patch.object(adb_link, "_adb_run", return_value=done) as ran:
+            answer = function("S", adb)
+        self.assertEqual(ran.call_args, call(adb, ["-s", "S", "get-state"], 8))
+        return answer
+
+    def test_present_only_accepts_the_device_state(self):
+        self.assertTrue(self.query(adb_link.present, stdout="device\n"))
+        self.assertFalse(self.query(adb_link.present, stdout="offline\n"))
+
+    def test_present_treats_a_missing_or_failing_query_as_absent(self):
+        with patch.object(adb_link, "adb_path", return_value=None), \
+             patch.object(adb_link, "_adb_run") as ran:
+            self.assertFalse(adb_link.present("S"))
+        ran.assert_not_called()
+        for error in (OSError("gone"), subprocess.TimeoutExpired("adb", 8)):
+            with patch.object(adb_link, "_adb_run", side_effect=error):
+                self.assertFalse(adb_link.present("S", "/usr/bin/adb"))
+
+    def test_the_automatic_lookup_is_used_when_no_adb_is_given(self):
+        with patch.object(adb_link, "adb_path", return_value="/found/adb"), \
+             patch.object(adb_link, "_adb_run", return_value=adb_link.ShellResult("device")) as ran:
+            self.assertTrue(adb_link.present("S"))
+        self.assertEqual(ran.call_args.args[0], "/found/adb")
+
+    def test_detached_needs_both_a_bad_exit_and_a_client_message(self):
+        self.assertTrue(self.query(adb_link.detached, returncode=1, stderr="adb: device 'S' not found"))
+        self.assertTrue(self.query(adb_link.detached, returncode=1, stdout="error: device offline\n"))
+        self.assertFalse(self.query(adb_link.detached, returncode=0, stdout="device\n", stderr=""))
+        self.assertFalse(self.query(adb_link.detached, returncode=0, stderr="adb: device 'S' not found"))
+        self.assertFalse(self.query(adb_link.detached, returncode=1, stdout="", stderr=""))
+
+    def test_detached_is_unknown_without_an_adb_or_when_the_query_fails(self):
+        with patch.object(adb_link, "adb_path", return_value=None):
+            self.assertFalse(adb_link.detached("S"))
+        with patch.object(adb_link, "_adb_run", side_effect=OSError("gone")):
+            self.assertFalse(adb_link.detached("S", "/usr/bin/adb"))
+
+
+class WaitForCommandTests(unittest.TestCase):
+    """等手机回来只有一条 `wait-for-device`，退出码 0 才算回来。"""
+
+    def wait(self, returncode=0, adb="/usr/bin/adb", timeout=15):
+        done = SimpleNamespace(returncode=returncode)
+        with patch.object(adb_link.subprocess, "run", return_value=done) as ran:
+            answer = adb_link.wait_for("S", adb, timeout)
+        self.assertEqual(ran.call_args, call(
+            [adb, "-s", "S", "wait-for-device"], capture_output=True,
+            timeout=timeout, creationflags=adb_link.NOWIN))
+        return answer
+
+    def test_the_wait_names_the_serial_and_reads_the_exit_code(self):
+        self.assertTrue(self.wait(0))
+        self.assertFalse(self.wait(1))
+
+    def test_the_default_wait_is_fifteen_seconds(self):
+        with patch.object(adb_link.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as ran:
+            self.assertTrue(adb_link.wait_for("S", "/usr/bin/adb"))
+        self.assertEqual(ran.call_args.kwargs["timeout"], 15)
+
+    def test_the_automatic_lookup_is_used_when_no_adb_is_given(self):
+        with patch.object(adb_link, "adb_path", return_value="/found/adb"), \
+             patch.object(adb_link.subprocess, "run", return_value=SimpleNamespace(returncode=0)) as ran:
+            self.assertTrue(adb_link.wait_for("S"))
+        self.assertEqual(ran.call_args.args[0][0], "/found/adb")
+
+    def test_no_adb_is_not_waited_for(self):
+        with patch.object(adb_link, "adb_path", return_value=None), \
+             patch.object(adb_link.subprocess, "run") as ran:
+            self.assertFalse(adb_link.wait_for("S"))
+        ran.assert_not_called()
+
+    def test_a_failed_or_slow_wait_is_not_a_return(self):
+        for error in (OSError("no adb"), subprocess.TimeoutExpired("adb", 15)):
+            with patch.object(adb_link.subprocess, "run", side_effect=error):
+                self.assertFalse(adb_link.wait_for("S", "/usr/bin/adb"))
+
+
+class DefaultTimeoutTests(unittest.TestCase):
+    """`invoke` / `push` 的默认超时同样是命令的一部分（调用方不传就按它走）。"""
+
+    def test_invoke_defaults_to_twenty_seconds(self):
+        done = SimpleNamespace(stdout="", stderr="", returncode=0)
+        with patch.object(adb_link.subprocess, "run", return_value=done) as ran:
+            adb_link.invoke("/opt/adb", "devices")
+        self.assertEqual(ran.call_args.kwargs["timeout"], 20)
+
+    def test_push_defaults_to_thirty_seconds(self):
+        done = SimpleNamespace(stdout="", stderr="", returncode=0)
+        with patch.object(adb_link.subprocess, "run", return_value=done) as ran:
+            adb_link.Connection("S", adb="/usr/bin/adb").push("a.dex", "/data/local/tmp/a.dex")
+        self.assertEqual(ran.call_args.kwargs["timeout"], 30)
+        self.assertEqual(ran.call_args.args[0][-2:], ["a.dex", "/data/local/tmp/a.dex"])
+
+
+class ValueObjectTests(unittest.TestCase):
+    def test_shell_result_defaults_to_an_empty_success(self):
+        result = adb_link.ShellResult()
+        self.assertEqual((result.stdout, result.stderr, result.returncode), ("", "", 0))
+
+    def test_link_broken_keeps_the_message_and_the_original(self):
+        original = RuntimeError("drops")
+        broken = adb_link.LinkBroken(original)
+        self.assertEqual(str(broken), "drops")
+        self.assertIs(broken.error, original)
+        plain = adb_link.LinkBroken("text")
+        self.assertEqual(str(plain), "text")
+        self.assertIsInstance(plain.error, RuntimeError)
+
+
+class TransportTimeoutTests(unittest.TestCase):
+    def test_the_timeout_reaches_the_injected_transport(self):
+        seen = []
+
+        def transport(command, timeout=None):
+            seen.append((command, timeout))
+            return adb_link.ShellResult("ok")
+
+        adb_link.Connection("S", transport=transport).shell("getprop x", timeout=7)
+        self.assertEqual(seen, [("getprop x", 7)])
+
+    def test_the_retry_waits_with_the_configured_adb(self):
+        adb = FakeAdb(BROKEN, ("ok", "", 0))
+        link = adb_link.Connection("S", adb="/usr/bin/adb", transport=adb)
+        with patch.object(adb_link, "wait_for", return_value=True) as waited:
+            link.shell("getprop x")
+        waited.assert_called_once_with("S", "/usr/bin/adb")
+
+    def test_a_missing_adb_names_the_install_doc(self):
+        with patch.object(adb_link, "adb_path", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "找不到 adb"):
+                adb_link.Connection("S").shell("getprop x")
+
+
+class CandidateLookupTests(unittest.TestCase):
+    def test_the_which_lookup_and_the_well_known_homes_are_pinned(self):
+        looked, expanded = [], []
+        with patch.object(adb_link.shutil, "which", side_effect=lambda name: looked.append(name)), \
+             patch.object(adb_link.os.path, "expanduser", side_effect=lambda path: expanded.append(path) or "/nope"), \
+             patch.object(adb_link.os.path, "exists", return_value=False), \
+             patch.dict(os.environ, {**HOME_ENV}, clear=True):
+            self.assertEqual(adb_link.adb_candidates(), [])
+        self.assertEqual(looked, ["adb"])
+        self.assertEqual(expanded, ["~/Library/Android/sdk/platform-tools/adb", "~/platform-tools/adb",
+                                    "~/android-tools/platform-tools/adb"])
+
+    def test_no_candidate_is_no_path(self):
+        with patch.object(adb_link, "adb_candidates", return_value=[]):
+            self.assertIsNone(adb_link.adb_path())
+
+
+class LostMessageTests(unittest.TestCase):
+    def test_no_detail_leaves_the_hint_alone(self):
+        self.assertEqual(str(adb_link.lost()), adb_link.HINT)
+        self.assertEqual(str(adb_link.lost(None)), adb_link.HINT)
+        self.assertEqual(str(adb_link.lost("   ")), adb_link.HINT)
+
+    def test_the_detail_is_the_last_two_hundred_characters(self):
+        detail = "PREFIX" + "z" * 199 + "TAIL"
+        self.assertEqual(str(adb_link.lost(detail)), adb_link.HINT + "\n原始错误：" + detail[-200:])
+
+
+class FocusWindowTests(unittest.TestCase):
+    def test_the_window_hash_form_is_read(self):
+        self.assertEqual(adb_link.focus_window("  mCurrentFocus=Window{4c2 com.a/.A}"), "com.a/.A")
+
+    def test_no_focus_field_is_empty(self):
+        self.assertEqual(adb_link.focus_window(""), "")
+        self.assertEqual(adb_link.focus_window(None), "")
+
+
+class KeyguardFieldTests(unittest.TestCase):
+    def test_mishowing_alone_is_locked_even_with_an_unlock_field(self):
+        out = ("  mCurrentFocus=Window{1 u0 NotificationShade}\n"
+               "  mIsShowing=true isKeyguardShowing=false\n")
+        self.assertTrue(adb_link.keyguard_showing(out))
+
+
+class FailureMessageAdbTests(unittest.TestCase):
+    def test_the_adb_override_reaches_the_presence_check(self):
+        error = RuntimeError("device 'S' not found")
+        with patch.object(adb_link, "present", side_effect=lambda serial, adb=None: adb is None):
+            message = adb_link.failure_message(error, "S", "/usr/bin/adb")
+        self.assertTrue(message.startswith(adb_link.HINT))
+
+
+class LostFromChainTests(unittest.TestCase):
+    def test_the_cause_chain_is_walked(self):
+        inner = RuntimeError("device 'S' not found")
+        outer = RuntimeError("wrapper")
+        outer.__cause__ = inner
+        with patch.object(adb_link, "present", return_value=False):
+            found = adb_link.lost_from(outer, "S")
+        self.assertIsInstance(found, adb_link.DeviceLost)
+        self.assertIn("RuntimeError: wrapper", str(found))
+
+    def test_the_presence_check_uses_the_same_serial_and_adb(self):
+        error = RuntimeError("device 'S' not found")
+
+        def present(serial, adb=None):
+            return (serial, adb) != ("S", "/usr/bin/adb")
+
+        with patch.object(adb_link, "present", side_effect=present):
+            self.assertIsInstance(adb_link.lost_from(error, "S", "/usr/bin/adb"), adb_link.DeviceLost)
+
+    def test_a_cycled_chain_terminates_without_a_link_error(self):
+        error = RuntimeError("读屏失败")
+        error.__cause__ = error
+        self.assertIsNone(adb_link.lost_from(error, "S"))
 
 
 if __name__ == "__main__":
