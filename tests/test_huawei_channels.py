@@ -698,6 +698,73 @@ class MainTests(unittest.TestCase):
             self.assertEqual(hw.main(["--serial", "S", "off", "approved.tsv"]), 0)
 
 
+class RebuiltMapTests(unittest.TestCase):
+    """#1549：verify 借历次 off 前快照区分「关过被 App 重建」与「从来没关过」。
+
+    快照行 = [包名, 渠道 ID, 名称, importance, 删除标记]；importance 0 即「关」。
+    任一份快照里这条渠道曾是「关」、verify 时却开着，只能是应用自己重建的；
+    快照缺失或读不了就返回空表，verify 退化成原措辞，不误判。"""
+
+    def read(self, root, model="ALN-AL00"):
+        with patch.object(run, "BACKUPS", str(root)), \
+             patch.object(run, "info", return_value={"model": model}):
+            return hw.rebuilt_map("S")
+
+    def test_a_channel_seen_off_in_any_snapshot_is_marked_rebuilt(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "ALN-AL00-gui")
+            folder.mkdir()
+            (folder / "huawei-channels-before-20261117-100000-000000.json").write_bytes(json.dumps({
+                "channels": [["com.example.a", "ad1", "营销通知", 0, False],
+                             ["com.example.a", "ad2", "活动通知", 1, False]]}).encode())
+            self.assertEqual(self.read(root), {("com.example.a", "ad1"): True})
+
+    def test_snapshots_that_only_saw_the_channel_on_produce_no_evidence(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "ALN-AL00-20261120-0900")
+            folder.mkdir()
+            (folder / "huawei-channels-before-20261120-090000-000000.json").write_bytes(json.dumps({
+                "channels": [["com.example.a", "ad1", "营销通知", 1, False]]}).encode())
+            self.assertEqual(self.read(root), {})
+
+    def test_deleted_and_short_rows_are_ignored_and_bad_files_are_skipped(self):
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root, "ALN-AL00-gui")
+            folder.mkdir()
+            (folder / "huawei-channels-before-20261117-100000-000000.json").write_bytes(json.dumps({
+                "channels": [["com.example.a", "ad1", "营销通知", 0, True],       # 已删除
+                             ["com.example.a", "ad3", "推荐通知", 0]]}).encode())  # 行太短
+            (folder / "huawei-channels-before-20261118-100000-000000.json").write_bytes(b"{broken")
+            (folder / "not-a-snapshot.txt").write_text("x")
+            self.assertEqual(self.read(root), {})
+
+    def test_a_backups_root_without_model_dirs_degrades_to_empty(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(self.read(root), {})
+
+
+class RebuiltVerifyTests(unittest.TestCase):
+    """verify 的两种成因在结果里要说得清：重建的点名，说不清的退化成原措辞。"""
+
+    def item(self):
+        return hw.Item("com.example.a", "ad1", "营销通知", "样例应用")
+
+    def run_verify(self, device, rebuilt):
+        with device.patches(), patch.object(hw, "rebuilt_map", return_value=rebuilt):
+            return hw.execute("offline-device", [self.item()], reader=device.reader, verify=True)
+
+    def test_a_rebuilt_channel_is_reported_as_rebuilt(self):
+        device = OfflineDevice()
+        result = self.run_verify(device, {("com.example.a", "ad1"): True})
+        self.assertEqual(result.failed,
+                         ["样例应用 / 营销通知：之前关过、现在又被 App 打开（渠道会被应用自行重建）"])
+
+    def test_without_evidence_the_wording_stays_the_old_one(self):
+        device = OfflineDevice()
+        result = self.run_verify(device, {})
+        self.assertEqual(result.failed, ["样例应用 / 营销通知：尚未达到目标状态"])
+
+
 class ExecuteTests(unittest.TestCase):
     """execute 的每条失败分支：在假设备上走到那一步，断言它对外给出的结果。"""
 

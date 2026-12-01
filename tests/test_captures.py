@@ -168,8 +168,9 @@ class UsageTests(unittest.TestCase):
     def test_an_unreadable_entry_is_skipped_and_the_rest_is_still_counted(self):
         """读不动的只跳过这一条：`continue` 换成 `break` 会丢掉同目录里排在后面的条目。
 
-        用假 `getsize` 让「读不动的是第一条」，不靠目录顺序——靠顺序的话，排到最后的那次
-        换成 `break` 与跳过同结果，Linux 的 ext4 上就判不出来（CI 上是这样活下来的）。
+        用假 `getsize` 让「读不动的是第一条」，期望值按被跳过那条的真实大小现算：
+        目录顺序不由用例控制（overlayfs 与 ext4 给出的先后不同，#1445），写死 (2, 9)
+        等于又把顺序依赖请回来。
         """
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for name, size in (("a", 3), ("b", 4), ("c", 5)):
@@ -184,7 +185,8 @@ class UsageTests(unittest.TestCase):
             return real(path)
 
         with patch("os.path.getsize", flaky):
-            self.assertEqual(captures.Captures(str(root)).usage(), (2, 9))
+            count, total = captures.Captures(str(root)).usage()
+        self.assertEqual((count, total), (2, 12 - real(seen[0])))
 
 
 class CaptureTests(unittest.TestCase):

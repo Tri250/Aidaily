@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 import adb_link
+from backups import Backups
 from chan_fast import ShellPhone, parse, truncated
 from channel_policy import protected_channel
 from fast import Phone
@@ -194,6 +195,32 @@ def restore_modes(reader, modes):
         raise RuntimeError("通知权限模式未恢复原值：" + "、".join(failures))
 
 
+def rebuilt_map(serial, model=None, root=None):
+    """verify 只看当前状态，分不清「从来没关过」与「关过被 App 重建」（#1549）。
+
+    历次 off 前快照里这条渠道曾是「关」（importance 0、未删除）、verify 时却开着：
+    工具只会把它往「关」拨，再变开只能是应用自己重建的。返回 {渠道键: True}；
+    快照缺失、读不了或对不上时返回空表，verify 退化成原措辞，不误判。"""
+    from run import BACKUPS, info
+    found: dict = {}
+    try:
+        model = model if model is not None else info(serial)["model"]
+        dirs = Backups(root if root is not None else BACKUPS).all(model)
+    except Exception:    # 只读兜底：型号或备份目录盘点失败，就退回原措辞
+        return found
+    for directory in dirs:
+        for path in sorted(Path(directory).glob("huawei-channels-before-*.json"), reverse=True):
+            try:
+                rows = json.loads(path.read_bytes()).get("channels", [])
+            except (OSError, ValueError):
+                continue
+            for row in rows:
+                # 行 = [包名, 渠道 ID, 名称, importance, 删除标记]；importance 0 即「关」
+                if len(row) >= 5 and row[3] == 0 and not row[4]:
+                    found[(row[0], row[1])] = True
+    return found
+
+
 def execute(serial, items, want_on=False, verify=False, phone=None, reader=None):
     """phone 可由现有 recipe 引擎提供，避免重复启动读屏服务。"""
     result = Result()
@@ -207,6 +234,7 @@ def execute(serial, items, want_on=False, verify=False, phone=None, reader=None)
         require_device(reader)
     before, apps_before = parse(reader)
     groups = defaultdict(list)
+    rebuilt = rebuilt_map(serial) if verify else {}
     modes = {package: permission_mode(reader, package)
              for package in dict.fromkeys(item.package for item in items)}
     for item in items:
@@ -226,7 +254,11 @@ def execute(serial, items, want_on=False, verify=False, phone=None, reader=None)
         elif modes[item.package] not in {"allow", "default"}:
             result.failed.append(item.app + "：通知权限模式未识别或未验证，未修改")
         elif verify:
-            result.failed.append(item.app + " / " + value[0] + "：尚未达到目标状态")
+            if item.key in rebuilt:
+                result.failed.append(item.app + " / " + value[0]
+                                     + "：之前关过、现在又被 App 打开（渠道会被应用自行重建）")
+            else:
+                result.failed.append(item.app + " / " + value[0] + "：尚未达到目标状态")
         else:
             groups[item.package].append(item)
     if not groups:
