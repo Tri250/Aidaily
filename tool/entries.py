@@ -163,8 +163,9 @@ ENTRIES = {
         "系统广告": Entry(
             menu="设置 → 安全 → 更多安全设置 → 广告与隐私",
             direct=(Direct("com.android.settings", ".Settings$AdAndPrivacyActivityForOsTwo", "智能推荐服务"),),
-            search=(Search("广告与隐私", "广告与隐私"),),
-            note="OriginOS 7 搜索结果点了直达；个性化广告、个性化推荐、智能推荐服务三个开关在同一页"),
+            search=(Search("广告与隐私", "广告与隐私"), Search("安全与隐私", "安全与隐私")),
+            note="OriginOS 7 搜索结果点了直达；个性化广告、个性化推荐、智能推荐服务三个开关在同一页。"
+                 "有的版本搜不到「广告与隐私」，再搜一遍「安全与隐私」（#1525）"),
         "阅图锁屏": Entry(
             menu="设置 → 桌面、锁屏与壁纸 → 锁屏设置 → 阅图锁屏",
             direct=(Direct("com.vivo.magazine", ".ui.MagazineSettings", ""),)),
@@ -192,7 +193,8 @@ ENTRIES = {
         "广告跟踪": Entry(
             menu="设置 → 搜索「广告」→ 广告与隐私",
             direct=(Direct("com.hihonor.id", ".oaid.ui.AdvertisingPrivacyActivity", "应用广告跟踪管理"),),
-            search=(Search("广告", "广告与隐私"),)),
+            search=(Search("广告", "广告与隐私"), Search("安全与隐私", "安全与隐私")),
+            note="有的版本搜不到「广告与隐私」，再搜一遍「安全与隐私」（#1525）"),
         "智能推荐服务": Entry(
             menu="设置 → 搜索「广告」→ 广告与隐私 → 智能推荐服务",
             direct=(Direct("com.hihonor.id", ".oaid.ui.IntelligentRecommendActivity", ""),)),

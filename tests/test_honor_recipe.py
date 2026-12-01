@@ -239,8 +239,21 @@ class HonorAdTrackingTests(unittest.TestCase):
         self.assertEqual([c.args[0] for c in p.tap.call_args_list],
                          ["更多选项", "全部关闭"])
 
+    def test_a_renamed_page_is_found_by_the_fallback_search(self):
+        """搜不到「广告与隐私」（有的版本这一页叫「安全与隐私」，#1525）：按顺序再搜一遍新名字，不进菜单。"""
+        p = self.tracking_phone()
+        p.start.side_effect = self.direct_fails
+        p.setting.side_effect = [False, True]
+        scope, _out = load_out(p, ["广告跟踪"])
+        self.assertEqual(scope["FAILED_STEPS"], [])
+        self.assertEqual([c.args for c in p.setting.call_args_list],
+                         [("广告", "广告与隐私"), ("安全与隐私", "安全与隐私")])
+        p.shell.assert_not_called()
+        self.assertEqual([c.args[0] for c in p.tap.call_args_list],
+                         ["更多选项", "全部关闭"])
+
     def test_a_failed_search_walks_the_three_level_menu_in_order(self):
-        """直达与设置搜索都不通：拉起设置页、清落空计数，再按三个精确点按进「广告与隐私」。"""
+        """直达与两档设置搜索都不通：拉起设置页、清落空计数，再按三个精确点按进「广告与隐私」。"""
         p = self.tracking_phone()
         p.start.side_effect = self.direct_fails
         order = self.timeline(p)

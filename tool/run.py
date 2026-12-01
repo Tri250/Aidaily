@@ -264,6 +264,32 @@ def android_release(serial):
     return first_nonempty(prop(serial, k) for k in ANDROID_RELEASE_KEYS)
 
 
+# UI locale 的候选属性：persist.sys.locale 是当前生效值，旧系统只有 ro.product.locale。
+LOCALE_PROPS = ("persist.sys.locale", "ro.product.locale")
+HANT_REGIONS = ("tw", "hk", "mo")
+
+# 繁体界面的提示（#1526）：机型脚本与判据按简体录制，繁体 UI 上逐段报「没找到」，
+# 用户会误判成机型不适配。只提示，不替机主切语言。
+TRADITIONAL_NOTE = ("⚠ 系统界面是繁体中文：脚本判据按简体录制，繁体界面会逐段报「没找到」。"
+                    "请把系统语言临时切到简体中文再跑，跑完再切回来。")
+
+
+def traditional_locale(locale):
+    """繁体中文的 locale 判据：zh-Hant* 直认；标了 zh-Hans* 不算；没标字母变体时按
+    TW / HK / MO 地区算。locale 形如 zh-CN / zh-TW / zh-Hant-TW，分隔符 - 或 _。"""
+    parts = [p for p in re.split(r"[-_]", (locale or "").strip().lower()) if p]
+    if not parts or parts[0] != "zh":
+        return False
+    if "hant" in parts[1:]:
+        return True
+    return "hans" not in parts[1:] and any(p in HANT_REGIONS for p in parts[1:])
+
+
+def ui_locale(serial):
+    """当前 UI locale：两个属性按序取第一个非空，都读不到返回空串。"""
+    return first_nonempty(prop(serial, k) for k in LOCALE_PROPS).strip()
+
+
 # 设备名的候选属性：同一台手机在不同 ROM 上只暴露其中一个。设备列表与 status-json 都按
 # 这里的顺序取第一个非空，两处显示的名字才不会分叉。
 NAME_PROPS = ("ro.vendor.oplus.market.name", "ro.product.marketname", "ro.product.vendor.marketname")
@@ -540,6 +566,8 @@ def cmd_check(serial, rest):
     i = info(serial); r, ref = recipe_for(i["model"], i["brand"], i, root=ROOT)
     print(f"机型：{i['name'] if i['name'].upper().startswith(i['brand'].upper()) else i['brand']+' '+i['name']}（{i['model']}），系统 {i['build']}，Android {i['android']}")
     print(f"锁屏：{'是（请机主解锁）' if locked(serial) else '否'}")
+    if traditional_locale(ui_locale(serial)):
+        print(TRADITIONAL_NOTE)
     if input_blocked(serial, i["brand"]):
         print(troubleshooting.CLICK + "：被系统拒绝。" + troubleshooting.XIAOMI_INPUT)
     if r and ref:
@@ -623,6 +651,8 @@ def cmd_recipe(serial, rest):
     safe_mode = bool(ref or not build_ok(i, recipe_meta(r)["build"]))
     if safe_mode:
         print("⚠ 安全模式：这份机型脚本不是按这台的型号和系统版本录的。只关脚本里点名的开关，找不到入口的步骤跳过。")
+    if traditional_locale(ui_locale(serial)):
+        print(TRADITIONAL_NOTE)
     # 手机版的亮屏由 App 自己的屏幕锁保证（#728）：写进去的 7 只能靠收尾改回，而收尾会被断线跳过（#731）。
     # None = 这台宿主没读过、也没写过，finally 就不还原。
     stay_on = None if ON_PHONE else sh(serial, "settings get global stay_on_while_plugged_in")

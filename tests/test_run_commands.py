@@ -611,6 +611,65 @@ class RecipeIdentityTests(unittest.TestCase):
         self.assertEqual(status["recipe_path"], os.path.join("recipes", "oppo", "PYB110", "recipe.py"))
 
 
+# ---------- #1526：繁体界面给一次性提示 ----------
+#   脚本判据按简体录制；繁体 UI 上逐段「没找到」会被误判成机型不适配。只提示，不替机主切语言。
+
+
+class TraditionalLocaleTests(unittest.TestCase):
+    def setUp(self):
+        patchers = [patch.object(run, "adb", return_value="adb"),
+                    patch.object(run.subprocess, "run", return_value=SimpleNamespace(
+                        stdout="List of devices attached\nS\tdevice\n")),
+                    patch.object(run, "info", return_value=ID_INFO),
+                    patch.object(run, "recipe_for", return_value=(ID_PATH, False)),
+                    patch.object(run, "recipe_meta", return_value={"build": "16.0.9", "steps": ["系统广告"]}),
+                    patch.object(run, "locked", return_value=False),
+                    patch.object(run, "input_blocked", return_value=False),
+                    patch.object(run, "ad_packages", return_value=()),
+                    patch.object(run, "quickapps", return_value=[]),
+                    patch.object(run, "local_counts", return_value=None),
+                    patch.object(run, "wait_unlocked", return_value=True),
+                    patch.object(run, "py", return_value=0)]
+        for patcher in patchers:
+            patcher.start(); self.addCleanup(patcher.stop)
+
+    def sh_with(self, locale):
+        return patch.object(run, "sh", side_effect=lambda s, c:
+                            locale if c.endswith("persist.sys.locale") else "0")
+
+    def check_output(self, locale):
+        out = io.StringIO()
+        with self.sh_with(locale), contextlib.redirect_stdout(out):
+            self.assertEqual(run.cmd_check("S", []), 0)
+        return out.getvalue()
+
+    def recipe_output(self, locale):
+        out = io.StringIO()
+        with self.sh_with(locale), contextlib.redirect_stdout(out):
+            self.assertEqual(run.cmd_recipe("S", []), 0)
+        return out.getvalue()
+
+    def test_traditional_locale_judgement(self):
+        cases = {"zh-CN": False, "zh-Hans": False, "zh-Hans-TW": False, "zh-Hant": True,
+                 "zh-Hant-TW": True, "zh_Hant_MO": True, "zh-TW": True, "zh-HK": True,
+                 "en-US": False, "": False}
+        for locale, want in cases.items():
+            with self.subTest(locale=locale):
+                self.assertEqual(run.traditional_locale(locale), want)
+
+    def test_check_warns_on_traditional_ui(self):
+        self.assertIn("请把系统语言临时切到简体中文再跑", self.check_output("zh-Hant-TW"))
+
+    def test_check_stays_quiet_on_simplified(self):
+        self.assertNotIn("繁体", self.check_output("zh-CN"))
+
+    def test_recipe_warns_on_traditional_ui(self):
+        self.assertIn("请把系统语言临时切到简体中文再跑", self.recipe_output("zh-TW"))
+
+    def test_recipe_stays_quiet_on_simplified(self):
+        self.assertNotIn("繁体", self.recipe_output("zh-CN"))
+
+
 # ---------- 来源 tests/test_finish_stay_on_632.py ----------
 #   #632：收尾按 `<型号>-gui` 目录里不存在的 stay_on.txt 把「插电常亮」写成 0。
 

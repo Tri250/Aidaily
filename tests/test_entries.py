@@ -2225,6 +2225,42 @@ class PnmNegativeScreenEntryTests(unittest.TestCase):
         self.assertTrue(any("input swipe" in c.args[0] for c in p.shell.call_args_list))
 
 
+class AdPrivacySearchFallbackTests(unittest.TestCase):
+    """搜不到「广告与隐私」时按顺序再搜一遍「安全与隐私」（#1525）。
+
+    有的版本这一页不叫「广告与隐私」：vivo 系统广告与 honor 广告跟踪的搜索档各挂一条兜底，
+    第一条命中就不往后试，两条都落空才交给调用方走菜单。"""
+
+    def reach_with(self, entry, setting):
+        seen = []
+        p = phone(FakeReader())
+        p.setting = lambda kw, result, **extra: seen.append((kw, result)) or setting(kw, result)
+        outcome = entries.reach(p, entry, log=lambda *a: None, sleep=no_wait, settle=0)
+        return outcome, seen
+
+    def test_vivo_system_ads_falls_back_to_the_renamed_page(self):
+        outcome, seen = self.reach_with(entries.ENTRIES["vivo"]["系统广告"],
+                                        lambda kw, result: kw == "安全与隐私")
+        self.assertEqual(outcome, "search")
+        self.assertEqual(seen, [("广告与隐私", "广告与隐私"), ("安全与隐私", "安全与隐私")])
+
+    def test_honor_ad_tracking_falls_back_to_the_renamed_page(self):
+        outcome, seen = self.reach_with(entries.ENTRIES["honor"]["广告跟踪"],
+                                        lambda kw, result: kw == "安全与隐私")
+        self.assertEqual(outcome, "search")
+        self.assertEqual(seen, [("广告", "广告与隐私"), ("安全与隐私", "安全与隐私")])
+
+    def test_first_hit_skips_the_fallback(self):
+        outcome, seen = self.reach_with(entries.ENTRIES["vivo"]["系统广告"], lambda kw, result: True)
+        self.assertEqual(outcome, "search")
+        self.assertEqual(seen, [("广告与隐私", "广告与隐私")])
+
+    def test_both_searches_missing_still_returns_none(self):
+        outcome, seen = self.reach_with(entries.ENTRIES["honor"]["广告跟踪"], lambda kw, result: False)
+        self.assertIsNone(outcome)
+        self.assertEqual(seen, [("广告", "广告与隐私"), ("安全与隐私", "安全与隐私")])
+
+
 class PnmAdTrackingEntryTests(unittest.TestCase):
     def test_ad_tracking_opens_the_privacy_activity_directly(self):
         """直达广告与隐私页：不再先搜设置、也不点三层菜单。"""
@@ -2244,6 +2280,16 @@ class PnmAdTrackingEntryTests(unittest.TestCase):
         p.start.assert_any_call(
             "com.hihonor.id", ".oaid.ui.AdvertisingPrivacyActivity", expect="应用广告跟踪管理")
         p.setting.assert_called_once_with("广告", "广告与隐私")
+
+    def test_ad_tracking_searches_the_renamed_page_when_the_first_name_misses(self):
+        """「广告与隐私」搜不到（结果页改叫「安全与隐私」，#1525）：按顺序再搜一遍新名字。"""
+        p = phone_796()
+        p.start.side_effect = landing_failed_796
+        p.setting.side_effect = [False, True]
+        scope, _ = load_796(p, PNM_796, "广告跟踪")
+        self.assertEqual(scope["FAILED_STEPS"], [])
+        self.assertEqual([c.args for c in p.setting.call_args_list],
+                         [("广告", "广告与隐私"), ("安全与隐私", "安全与隐私")])
 
     def test_ad_tracking_does_not_swallow_a_lost_connection(self):
         """断线不是「这一档不通」：不许当成入口改名去走设置搜索。

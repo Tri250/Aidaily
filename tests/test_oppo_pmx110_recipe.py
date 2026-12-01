@@ -274,6 +274,51 @@ class NavigationTests(unittest.TestCase):
         self.p.top.assert_not_called()
         self.scope["page"].assert_called_once_with("推荐服务", None, None)
 
+    def test_labelled_fallback_matches_the_notification_suffix(self):
+        """负一屏齿轮带更新红点时读屏把「设置」读成「设置,有新通知」（#1578）。"""
+        self.p.tree.return_value = ET.fromstring(
+            '<hierarchy><node content-desc="设置,有新通知" clickable="true" bounds="[900,100][1000,200]"/></hierarchy>')
+        self.p.on_screen.return_value = True
+        self.p.settle.return_value = True
+        self.scope["page"] = Mock()
+        self.scope["row"]("设置", title="推荐服务", labelled=True)
+        self.p.click.assert_called_once_with(950, 150)
+        self.scope["page"].assert_called_once_with("推荐服务", None, None)
+
+    def test_labelled_fallback_rejects_words_without_a_separator(self):
+        """「设置壁纸」不是「设置」的带后缀读法：labelled 档照旧不认。"""
+        self.p.tree.return_value = ET.fromstring(
+            '<hierarchy><node content-desc="设置壁纸" clickable="true" bounds="[900,100][1000,200]"/></hierarchy>')
+        self.p.on_screen.return_value = True
+        self.p.settle.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "没找到入口「设置」"):
+            self.scope["row"]("设置", title="推荐服务", labelled=True)
+        self.p.click.assert_not_called()
+
+    def test_labelled_fallback_still_requires_a_unique_entry(self):
+        self.p.tree.return_value = ET.fromstring(
+            '<hierarchy>'
+            '<node content-desc="设置,有新通知" clickable="true" bounds="[900,100][1000,200]"/>'
+            '<node text="设置,有新通知" clickable="true" bounds="[900,300][1000,400]"/>'
+            '</hierarchy>')
+        self.p.on_screen.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "「设置」入口不唯一"):
+            self.scope["row"]("设置", title="推荐服务", labelled=True)
+        self.p.click.assert_not_called()
+
+    def test_exact_match_wins_over_the_labelled_fallback(self):
+        """「设置」本身就在屏上时不用带后缀那一档，点中的是精确那一行。"""
+        self.p.tree.return_value = ET.fromstring(
+            '<hierarchy>'
+            '<node content-desc="设置,有新通知" clickable="true" bounds="[900,100][1000,200]"/>'
+            '<node text="设置" clickable="true" bounds="[900,300][1000,400]"/>'
+            '</hierarchy>')
+        self.p.on_screen.return_value = True
+        self.p.settle.return_value = True
+        self.scope["page"] = Mock()
+        self.scope["row"]("设置", title="推荐服务", labelled=True)
+        self.p.click.assert_called_once_with(950, 350)
+
 
 class SearchStepTests(unittest.TestCase):
     def setUp(self):
@@ -658,6 +703,8 @@ class NegativeScreenTests(unittest.TestCase):
         scope["hide_carousel"].assert_called_once_with()
         scope["close_named_optional"].assert_called_once_with(["热点资讯"], "热点资讯")
         self.assertEqual([c.args[0] for c in scope["row"].call_args_list], ["设置", "推荐服务"])
+        # 齿轮读作「设置,有新通知」的机型也要能进设置页：assistant_screen 用 labelled 档（#1578）。
+        self.assertEqual(scope["row"].call_args_list[0].kwargs, {"title": "推荐服务", "labelled": True})
         self.assertIn("InfoFlowSettingActivity", scope["open_page"].call_args.args[0])    # 直达，不回设置页找（#650）
 
 
