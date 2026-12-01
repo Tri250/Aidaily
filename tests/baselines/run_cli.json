@@ -68,7 +68,7 @@
     },
     "unsuspend-按记录还原": {
       "rc": 0,
-      "stdout": "com.example.ad 已恢复挂起状态\n",
+      "stdout": "com.example.ad 已解除挂起\n",
       "stderr": ""
     },
     "unsuspend-还原失败": {

@@ -189,14 +189,17 @@ class GlobalMsaNetTests(unittest.TestCase):
              patch.object(run, "msa_net", autospec=True,
                           return_value={"ok": True, "supported": True, "chain3": "", "reason": ""}) as net, \
              patch.object(sys, "argv", ["run.py", "-s", "test", "unsuspend", self.GLOBAL]), \
-             contextlib.redirect_stdout(io.StringIO()):
+             contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(run.main(), 0)
         net.assert_called_once_with("test", True, self.GLOBAL, chain3="")
+        # #1548：成功分支要像 suspend 一样带出联网状态，且不能读成「恢复成挂起」
+        self.assertIn("已解除挂起；联网已还原", output.getvalue())
 
 
 class SuspendExitTests(unittest.TestCase):
     """挂起不杀已运行的进程：广告服务常常正跑着，所有包挂起后补 force-stop 让它退出
-    （先例 quickapp off）；退没退出如实报告，被系统再拉起的机型只知会、不算失败。"""
+    （先例 quickapp off）；进程没退等一拍再补一刀、只重试一次，退没退出如实报告，
+    被系统再拉起的机型只知会、不算失败。"""
     DOMAIN = "packages"
 
     def setUp(self):
@@ -223,11 +226,34 @@ class SuspendExitTests(unittest.TestCase):
              patch.object(run, "latest_backup", return_value=directory), \
              patch.object(run, "suspended", return_value=True), \
              patch.object(run, "processes", return_value=True), \
-             patch.object(run, "sh_all", return_value="Success"), patch.object(run, "sh"), \
+             patch("run.time.sleep") as sleep, \
+             patch.object(run, "sh_all", return_value="Success"), patch.object(run, "sh") as shell, \
              patch.object(sys, "argv", ["run.py", "-s", "test", "suspend", "com.test.ads"]), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(run.main(), 0)
+        sent = [c.args[1] for c in shell.call_args_list]
+        self.assertEqual(sent.count("am force-stop com.test.ads"), 2, "进程没退要等一拍补一刀再复查")
+        sleep.assert_called_once()
         self.assertIn("进程仍在运行（挂起仍有效）", output.getvalue())
+
+    def test_process_exits_after_the_one_retry_is_not_reported_as_running(self):
+        # 有的系统 force-stop 后进程要过一会才退：重试一次后退出就不报「仍在运行」，
+        # 也只补这一刀，不为等进程退出无限重试。
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(run, "latest_backup", return_value=directory), \
+             patch.object(run, "suspended", return_value=True), \
+             patch.object(run, "processes", side_effect=[True, False]), \
+             patch("run.time.sleep") as sleep, \
+             patch.object(run, "sh_all", return_value="Success"), patch.object(run, "sh") as shell, \
+             patch.object(sys, "argv", ["run.py", "-s", "test", "suspend", "com.test.ads"]), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(run.main(), 0)
+            sent = [c.args[1] for c in shell.call_args_list]
+            self.assertEqual(sent.count("am force-stop com.test.ads"), 2)
+            sleep.assert_called_once()
+            self.assertNotIn("进程仍在运行", output.getvalue())
+            self.assertIn("已挂起", output.getvalue())
+            self.assertIn("com.test.ads", Path(directory, "suspended.txt").read_text())
 
     def test_msa_force_stops_before_cutting_network(self):
         with tempfile.TemporaryDirectory() as directory, \

@@ -703,7 +703,12 @@ def cmd_suspend(serial, rest):
                     extra = "；部分完成：" + network["reason"]
                     failures += 1
             if processes(serial, p):
-                extra = (extra + "；" if extra else "") + "进程仍在运行（挂起仍有效）"
+                # 有的系统 force-stop 后进程要过一小会才退：等一拍再补一刀，只重试一次，
+                # 仍活着才如实报告；挂起本身不受影响，被系统再拉起的机型同样只知会。
+                time.sleep(1.0)
+                sh(serial, f"am force-stop {p}")
+                if processes(serial, p):
+                    extra = (extra + "；" if extra else "") + "进程仍在运行（挂起仍有效）"
             print(f"  {p}：已挂起{extra}")
         else:
             failures += 1
@@ -730,10 +735,14 @@ def cmd_unsuspend(serial, rest):
                 extra = "；联网还原失败：" + network["reason"]
             elif not network["supported"]:
                 extra = "；本机无 msa 断网接口，未更改联网设置"
-            elif path and not still:
-                os.remove(path)          # 包还挂着或联网没还原成，记录留着下次重试
+            else:
+                extra = "；联网已还原"
+                if path and not still:
+                    os.remove(path)      # 包还挂着或联网没还原成，记录留着下次重试
         failures += still
-        print(p, ("解除挂起失败" if still else "已恢复挂起状态") + extra)
+        # 「已恢复挂起状态」会被读成「恢复成挂起」（#474 复测、#1548）：成功说「已解除挂起」，
+        # 联网状态像 suspend 一样带出来；失败分支措辞不动。
+        print(p, ("解除挂起失败" if still else "已解除挂起") + extra)
     return 1 if failures else 0
 
 
