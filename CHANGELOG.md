@@ -4,6 +4,13 @@
 
 ## 未发布
 
+### 改善
+
+- 桌面客户端（gui/web）界面 UX 打磨：字号统一为 12–22px 六档 token，字体栈 system-ui 优先并加抗锯齿
+- 按钮、侧栏步骤、chips、输入框补 hover / 焦点反馈与过渡动画；弹窗淡入缩放出场；prefers-reduced-motion 下全部动画停用
+- 全面溢出防护：主栏 `minmax(0,1fr)`、flex/grid 子项 `min-width:0`，长包名、序列号、日志 `overflow-wrap:anywhere`，弹窗限高滚动，按钮组可换行
+- 浅色 `--warn` 加深至 #9a5700（对比度 ≥4.5:1）；新增 code / select / progress 样式、键盘焦点环与细滚动条
+
 ## 0.4.9 · 2026-12-01
 
 4908 项设备无关回归通过（Linux 3.13），ruff、mypy 与机型脚本类型检查（88 份）通过。本机没有真机复测；本版只动代码侧能验的部分，仍卡在真机上的项见 [docs/09](docs/09-社区问题处理.md)「待真机确认」。Windows 两包与手机版 APK 由 CI 按 tag 出包，APK 为固定调试签名（本机无发布证书）。
